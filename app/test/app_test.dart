@@ -9,15 +9,27 @@ import 'package:shear_privacy_vpn/store.dart';
 import 'package:shear_privacy_vpn/vpn_copy.dart';
 
 class FakeBackend implements VpnBackend {
+  FakeBackend({this.startDelay = Duration.zero});
+
+  /// How long the engine takes to start (a loaded machine is slow).
+  final Duration startDelay;
   VpnStatus now = const VpnStatus();
   String? code;
   bool? lastKill;
   int quits = 0;
+  int statusCalls = 0;
 
   @override
-  Future<void> start(String pairingCode, String pairingFile) async => code = pairingCode;
+  Future<void> start(String pairingCode, String pairingFile) async {
+    await Future<void>.delayed(startDelay);
+    code = pairingCode;
+  }
+
   @override
-  Future<VpnStatus> status() async => now;
+  Future<VpnStatus> status() async {
+    statusCalls++;
+    return now;
+  }
   @override
   Future<VpnStatus> connect({required bool killSwitch}) async {
     lastKill = killSwitch;
@@ -88,15 +100,26 @@ void main() {
     setUp(() async => dir = await Directory.systemTemp.createTemp('spv-ui-'));
     tearDown(() => dir.delete(recursive: true));
 
-    Future<FakeBackend> pump(WidgetTester t) async {
-      final b = FakeBackend();
+    Future<FakeBackend> pump(WidgetTester t, {Duration startDelay = Duration.zero}) async {
+      final b = FakeBackend(startDelay: startDelay);
       await t.runAsync(() async {
         await t.pumpWidget(ShearPrivacyVpnApp(backend: b, store: AppStore(dir)));
-        await Future<void>.delayed(const Duration(milliseconds: 300));
+        // Ready when the engine has its pairing code and the first status is read: a
+        // wait for that, not for a fixed time (a loaded machine is slower than 300 ms).
+        final end = DateTime.now().add(const Duration(seconds: 10));
+        while ((b.code == null || b.statusCalls == 0) && DateTime.now().isBefore(end)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
       });
       await t.pump();
       return b;
     }
+
+    testWidgets('a slow engine start still comes up ready', (t) async {
+      final b = await pump(t, startDelay: const Duration(milliseconds: 800));
+      expect(b.code, isNotNull);
+      expect(find.text('Disconnected'), findsOneWidget);
+    });
 
     testWidgets('connect and disconnect, Finland only, no logs badge', (t) async {
       final b = await pump(t);
