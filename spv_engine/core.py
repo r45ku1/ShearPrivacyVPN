@@ -82,7 +82,8 @@ class Engine:
             self._worker.start()
         return self.status.as_json()
 
-    def disconnect(self, wait: float = 10.0) -> dict:
+    def disconnect(self, wait: float = 45.0) -> dict:
+        """Stops the tunnel and waits for the network to be put back (netsh is slow on a busy PC)."""
         with self._lock:
             self._want = False
             self._stop.set()

@@ -49,7 +49,7 @@ def size(ranges_text, version):
 
 
 def rule(cmds, name):
-    found = [c for c in cmds if spec(c, "name") == name]
+    found = [c for c in cmds if spec(c, "description") == name]
     return found[0] if found else None
 
 
@@ -106,7 +106,7 @@ class FakeRoutes:
         return self.via
 
 
-def make(fail_on=None, created=True, via=VIA, repin_every=60.0):
+def make(fail_on=None, created=True, via=VIA, repin_every=60.0, firewall=True):
     log = Log()
     tuns = []
 
@@ -118,7 +118,7 @@ def make(fail_on=None, created=True, via=VIA, repin_every=60.0):
 
     routes = FakeRoutes(log, via)
     net = wn.WindowsNet(runner=FakeRunner(log, fail_on), open_tun=open_tun, find_route=routes,
-                        repin_every=repin_every)
+                        repin_every=repin_every, firewall_on=lambda: firewall)
     return net, log, tuns, routes
 
 
@@ -164,11 +164,12 @@ class Guard(unittest.TestCase):
         for ks in (False, True):
             for c in wn.guard_commands(NODE, PORT, ks):
                 self.assertEqual(c[:5], ["netsh", "advfirewall", "firewall", "add", "rule"])
-                self.assertTrue(spec(c, "name").startswith("Shear Privacy VPN - "))
+                # One shared name, so one netsh call removes the whole guard; each rule says what it is.
+                self.assertEqual(spec(c, "name"), "Shear Privacy VPN")
                 self.assertEqual(spec(c, "dir"), "out")
                 self.assertEqual(spec(c, "action"), "block")
                 self.assertEqual(spec(c, "profile"), "any")
-                self.assertIn(spec(c, "name"), wn.ALL_RULES)
+                self.assertIn(spec(c, "description"), wn.ALL_RULES)
 
     def test_dns_blocked_everywhere_but_the_gateway(self):
         g = wn.guard_commands(NODE, PORT, False)
@@ -206,7 +207,7 @@ class Guard(unittest.TestCase):
         self.assertNotIn(".", remote.replace("::ffff", ""))  # IPv6 only
 
     def test_kill_switch_off_adds_no_strict_rules(self):
-        names = {spec(c, "name") for c in wn.guard_commands(NODE, PORT, False)}
+        names = {spec(c, "description") for c in wn.guard_commands(NODE, PORT, False)}
         self.assertFalse(names & {wn.RULE_KS_IPV4, wn.RULE_KS_NODE_TCP, wn.RULE_KS_NODE_UDP})
 
     def test_kill_switch_on_is_strict(self):
@@ -235,20 +236,28 @@ class Guard(unittest.TestCase):
         with self.assertRaises(OSError):
             wn.guard_commands(NODE, 0, False)
 
-    def test_guard_down_removes_by_name_and_prefix(self):
-        down = wn.guard_down_commands()
-        deleted = {spec(c, "name") for c in down if c[:5] == ["netsh", "advfirewall", "firewall", "delete", "rule"]}
-        self.assertEqual(deleted, set(wn.ALL_RULES))
-        sweep = down[-1]
-        self.assertEqual(sweep[0], "powershell")
-        self.assertIn("-DisplayName 'Shear Privacy VPN -*'", sweep[-1])
-        self.assertIn("Remove-NetFirewallRule", sweep[-1])
+    def test_guard_down_is_one_delete_by_the_shared_name(self):
+        self.assertEqual(wn.guard_down_commands(),
+                         [["netsh", "advfirewall", "firewall", "delete", "rule", "name=Shear Privacy VPN"]])
 
-    def test_prepare_sweeps_stale_rules_then_checks_firewall_on(self):
-        script = wn.prepare_guard_command()[-1]
-        self.assertLess(script.index("Remove-NetFirewallRule"), script.index("Get-NetFirewallProfile"))
-        self.assertIn("'Shear Privacy VPN -*'", script)
-        self.assertIn("exit 3", script)
+    def test_no_powershell_anywhere(self):
+        # PowerShell's firewall cmdlets took 5 to 20 s per call on a real laptop.
+        everything = (wn.guard_commands(NODE, PORT, True) + wn.guard_down_commands()
+                      + wn.revert_commands(TUN_IF, [["route", "delete", "a"]], True))
+        self.assertFalse([c for c in everything if c[0].lower().startswith("powershell")])
+        self.assertFalse(hasattr(wn, "prepare_guard_command"))
+
+    def test_firewall_on_reads_the_policy_before_the_local_setting(self):
+        base = "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\"
+        pol = "SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\"
+        on = {base + p: 1 for p in ("DomainProfile", "StandardProfile", "PublicProfile")}
+        self.assertTrue(wn.firewall_enabled(on.get))
+        self.assertFalse(wn.firewall_enabled({**on, base + "PublicProfile": 0}.get))
+        # A policy that turns a profile off wins over the local setting, and one that turns it on too.
+        self.assertFalse(wn.firewall_enabled({**on, pol + "StandardProfile": 0}.get))
+        self.assertTrue(wn.firewall_enabled({**on, base + "PublicProfile": 0, pol + "PublicProfile": 1}.get))
+        # Nothing readable: not known to be on, so not on.
+        self.assertFalse(wn.firewall_enabled({}.get))
 
 
 class Commands(unittest.TestCase):
@@ -310,10 +319,18 @@ class Commands(unittest.TestCase):
 
 
 class Apply(unittest.TestCase):
+    def test_refuses_while_the_firewall_is_off(self):
+        net, log, tuns, routes = make(firewall=False)
+        with self.assertRaises(OSError) as cm:
+            net.apply(PARAMS, NODE, PORT, False)
+        self.assertIn("Windows Firewall is off", str(cm.exception))
+        self.assertFalse([c for c in cmds(log) if c[3:5] == ["add", "rule"]])
+        self.assertEqual(tuns, [])
+
     def test_order_guard_first_then_adapter_dns_routes(self):
         net, log, tuns, routes = make()
         net.apply(PARAMS, NODE, PORT, True)
-        prep = first(log, lambda x: x[0] == "cmd" and x[1][0] == "powershell")
+        prep = first(log, lambda x: x[0] == "cmd" and x[1][3:5] == ["delete", "rule"])
         guard = [i for i, x in enumerate(log.lines) if x[0] == "cmd" and x[1][3:5] == ["add", "rule"]]
         find = first(log, lambda x: x[0] == "find")
         opened = first(log, lambda x: x == ("tun", "open"))
@@ -422,13 +439,6 @@ class Apply(unittest.TestCase):
         self.assertEqual(log.lines, [])
         self.assertEqual(tuns, [])
 
-    def test_firewall_off_fails_before_any_rule(self):
-        net, log, tuns, _ = make(fail_on="Get-NetFirewallProfile")
-        with self.assertRaises(OSError):
-            net.apply(PARAMS, NODE, PORT, False)
-        self.assertFalse(any(c[3:5] == ["add", "rule"] for c in cmds(log)))
-        self.assertEqual(tuns, [])
-
     def test_reused_adapter_loses_stale_routes_first(self):
         net, log, _, _ = make(created=False)
         net.apply(PARAMS, NODE, PORT, False)
@@ -501,7 +511,7 @@ class Revert(unittest.TestCase):
         self.assertEqual(log.lines[n:], [])
 
     def test_guard_failure_midway_takes_the_guard_down(self):
-        net, log, tuns, _ = make(fail_on="name=Shear Privacy VPN - IPv6")
+        net, log, tuns, _ = make(fail_on="description=Shear Privacy VPN - IPv6")
         with self.assertRaises(OSError):
             net.apply(PARAMS, NODE, PORT, False)
         self.assertEqual(cmds(log)[-len(wn.guard_down_commands()):], wn.guard_down_commands())

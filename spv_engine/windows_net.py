@@ -11,7 +11,8 @@ Same interface as linux_net.LinuxNet (driven by core.Engine):
 Adapter. Wintun, through the functions of the official wintun.h API only (the Wintun
 prebuilt-binaries licence allows redistributing wintun.dll only alongside software that
 uses it through that API). The DLL is loaded from next to the frozen executable, or from
-third_party/wintun/<arch>/wintun.dll in the repo; it is never downloaded. An adapter made
+third_party/wintun/<arch>/wintun.dll in a checkout (put there by tools/fetch_wintun.py,
+which checks the pinned sha256; the engine itself never downloads anything). An adapter made
 with WintunCreateAdapter is removed by WintunCloseAdapter, and by Windows when the process
 ends, so the adapter and every route on it are runtime only.
 
@@ -55,7 +56,10 @@ TUNNEL_TYPE = "ShearPrivacyVPN"
 # Fixed so Windows sees the same network each time (no new network-profile entry per connect).
 ADAPTER_GUID = "{1200F1F6-D76C-4A60-94E0-BA3E029FAFDC}"
 
-RULE_PREFIX = "Shear Privacy VPN -"
+# Every guard rule has this one name (netsh allows many rules with one name), so a single
+# "delete rule name=..." removes the whole guard; the description says what each rule is.
+RULE_NAME = "Shear Privacy VPN"
+RULE_PREFIX = f"{RULE_NAME} -"
 TUNNEL_NET = ipaddress.IPv4Network("10.77.0.0/24")
 GATEWAY = "10.77.0.1"
 LOOPBACK4 = ipaddress.IPv4Network("127.0.0.0/8")
@@ -143,8 +147,9 @@ def ports_except(port: int) -> str:
 
 # ---------------------------------------------------------------- command builders (pure)
 
-def _rule(name: str, **spec: str) -> list[str]:
-    argv = ["netsh", "advfirewall", "firewall", "add", "rule", f"name={name}", "dir=out", "action=block"]
+def _rule(what: str, **spec: str) -> list[str]:
+    argv = ["netsh", "advfirewall", "firewall", "add", "rule", f"name={RULE_NAME}", f"description={what}",
+            "dir=out", "action=block"]
     argv += [f"{k}={v}" for k, v in spec.items()]
     return argv + ["profile=any", "enable=yes"]
 
@@ -172,26 +177,37 @@ def guard_commands(node_ip: str, node_port: int, kill_switch: bool) -> list[list
     return cmds
 
 
-_SWEEP = (f"Get-NetFirewallRule -DisplayName '{RULE_PREFIX}*' -ErrorAction SilentlyContinue | "
-          "Remove-NetFirewallRule -ErrorAction SilentlyContinue")
-
-
-def prepare_guard_command() -> list[str]:
-    """Before the guard goes up: remove any rule with the prefix (a crashed run's), then exit
-    non-zero unless Windows Firewall is on for every profile (rules do nothing while it is off)."""
-    return _powershell(_SWEEP + "; if (@(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop | "
-                       "Where-Object { -not $_.Enabled }).Count -gt 0) { exit 3 }; exit 0")
-
-
 def guard_down_commands() -> list[list[str]]:
-    """Removes the guard: each rule by its exact name, then anything else carrying the prefix."""
-    cmds = [["netsh", "advfirewall", "firewall", "delete", "rule", f"name={n}"] for n in ALL_RULES]
-    cmds.append(_powershell(_SWEEP))
-    return cmds
+    """Removes the guard, and any a crashed run left: one call, by the shared name."""
+    return [["netsh", "advfirewall", "firewall", "delete", "rule", f"name={RULE_NAME}"]]
 
 
-def _powershell(script: str) -> list[str]:
-    return ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+_FW_LOCAL = "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\"
+_FW_POLICY = "SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\"
+_FW_PROFILES = ("DomainProfile", "StandardProfile", "PublicProfile")
+
+
+def _read_enable_firewall(key: str):
+    """EnableFirewall under HKLM\\<key>, or None when it is not set."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as k:
+            return int(winreg.QueryValueEx(k, "EnableFirewall")[0])
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def firewall_enabled(read=_read_enable_firewall) -> bool:
+    """Whether Windows Firewall is on for every profile (the guard's rules do nothing while it
+    is off). A group policy setting wins over the local one; a profile not known to be on is off."""
+    for prof in _FW_PROFILES:
+        v = read(_FW_POLICY + prof)
+        if v is None:
+            v = read(_FW_LOCAL + prof)
+        if v != 1:
+            return False
+    return True
 
 
 def adapter_commands(if_index: int, vpn_ip: str, mtu: int) -> list[list[str]]:
@@ -588,8 +604,10 @@ REPIN_EVERY = 2.0
 class WindowsNet:
     """runner, open_tun and find_route are the system hooks (tests pass fakes)."""
 
-    def __init__(self, runner=run, open_tun=None, find_route=route_to_node, repin_every: float = REPIN_EVERY):
+    def __init__(self, runner=run, open_tun=None, find_route=route_to_node, repin_every: float = REPIN_EVERY,
+                 firewall_on=firewall_enabled):
         self._run = runner
+        self._firewall_on = firewall_on
         self._open_tun = open_tun or WintunTun.open
         self._find_route = find_route
         self._repin_every = repin_every
@@ -620,7 +638,10 @@ class WindowsNet:
         cmds = guard_commands(node_ip, node_port, kill_switch)
         self._guard_touched = True
         self._guard_spec = None
-        self._run(prepare_guard_command(), check=True)
+        for cmd in guard_down_commands():  # a crashed run's rules, if any (no rule: exit 1, fine)
+            self._run(cmd, check=False)
+        if not self._firewall_on():
+            raise OSError("Windows Firewall is off, so the leak guard cannot work. Turn it on, then connect.")
         for cmd in cmds:
             self._run(cmd, check=True)
         self._guard_spec = spec
