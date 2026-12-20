@@ -37,6 +37,25 @@ Every frame starts `"RPT3" || type(1)`.
 | 4 | PING | same layout, empty payload (client to node) |
 | 5 | PONG | same layout, empty payload (node to client) |
 | 6 | BYE | same layout, empty payload (client to node: forget this session) |
+| 7 | COOKIE | cookie(16), nothing after (node to client) |
+| 8 | HELLO_COOKIE | cookie(16) then a whole CLIENT_HELLO frame (client to node) |
+
+## Cookie
+
+A bare CLIENT_HELLO costs the node one HMAC and gets only a COOKIE back (21 bytes, smaller
+than the hello, so the node is no amplifier), with no state kept. The client sends the
+same CLIENT_HELLO again inside a HELLO_COOKIE; only a cookie that checks out reaches the
+hello limits and the ElGamal work. So a sender has to receive at the address it claims.
+
+```
+epoch  = floor(unix_time / 30)
+cookie = HMAC-SHA256(cookie_key, "RPT3-COOKIE|" || ipv4(4) || u16 port || u64 epoch)[:16]
+```
+
+`cookie_key` is 32 random bytes made when the node starts, held in memory only. The node
+takes this epoch's cookie and the last one's. A session opened by a hello stays
+unconfirmed until a session frame from the client opens; an unconfirmed session is
+dropped after 10 s.
 
 ## Handshake
 
@@ -81,11 +100,14 @@ nonce 12 random bytes. Each direction counts its frames from 1. A receiver keeps
 A frame that does not open changes nothing. Only a frame that opens may move the
 node's return address for the session (roaming). The node:
 
-- answers PING with PONG; forgets the session on BYE or after 180 s without a frame;
+- answers PING with PONG; forgets the session on BYE or after 180 s without a frame
+  (10 s while it is unconfirmed);
 - writes a DATA payload to its tunnel only when the packet's source is the session's
-  address and its destination is a global unicast address or the gateway (no client can
-  reach another client, the host's networks or the cloud's metadata service);
-- limits hellos (4 per 10 s per source, 20 per second in all, 250 sessions).
+  address and its destination is a global unicast address that is not one of the host's
+  own, or the gateway on UDP or TCP port 53 (no client can reach another client, the
+  host itself, the host's networks or the cloud's metadata service);
+- limits hellos (4 per 10 s per source, 20 per second in all, 250 sessions, at most 4096
+  sources tracked) and TCP DNS (32 connections at once).
 
 The client sends PING every 10 s and treats 35 s without an opened frame as a lost link.
 
@@ -93,14 +115,22 @@ The client sends PING every 10 s and treats 35 s without an opened frame as a lo
 
 The node gives `10.77.0.0/24`: gateway `10.77.0.1` (also the resolver, UDP and TCP 53),
 clients from `10.77.0.2`. Clients route `0.0.0.0/1` and `128.0.0.0/1` into the tunnel,
-send all DNS to the gateway, and block DNS elsewhere and all IPv6 while connected.
+send all DNS to the gateway, and block while connected: DNS (53, 853) elsewhere, DNS over
+HTTPS (443) to the well-known public resolvers outside the tunnel, mDNS (5353) and LLMNR
+(5355), and all IPv6 but link-local. On Windows "outside the tunnel" means any local
+address but the tunnel's own, and the engine refuses to connect while another interface
+holds a `10.77.0.x` address. With the kill switch, nothing else leaves outside the tunnel
+but the RPT port to the node.
 
 ## Control API (engine and app, loopback only)
 
 `http://127.0.0.1:47830`. Every call but hello needs `Authorization: Bearer <pairing code>`
 (24 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, shown in groups of four; dashes
-and case are ignored). The Host header must be `127.0.0.1:47830` or `localhost:47830`.
+and case are ignored). There must be exactly one Host header, `127.0.0.1:47830` or
+`localhost:47830`, and no Origin header (a browser's request is refused with 403).
 POST bodies are `application/json`, at most 4096 bytes. There is no CORS and no OPTIONS.
+A connection that has not sent its request within 5 s is closed, and at most 4 are
+served at once (a fifth is closed unanswered).
 
 | call | body | answer |
 |---|---|---|

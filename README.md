@@ -28,8 +28,9 @@ this app, never inside the wallet.
   idle seconds or a restart. Each connection uses a fresh device key, so nothing on the
   wire or on the node ties two connections to one device.
 - While connected, every IPv4 packet goes through the tunnel, DNS goes only to the node,
-  DNS elsewhere and all IPv6 are blocked. The kill switch (off by default) blocks
-  everything if the tunnel drops.
+  DNS elsewhere, DNS over HTTPS to the public resolvers, mDNS, LLMNR and all IPv6 are
+  blocked outside it. No app can route around the tunnel. The kill switch (off by
+  default) blocks everything if the tunnel drops.
 - The control API listens on 127.0.0.1 only and needs the pairing code.
 
 ## Build and test
