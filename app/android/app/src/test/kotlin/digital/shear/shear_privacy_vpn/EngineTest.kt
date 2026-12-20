@@ -32,12 +32,29 @@ class EngineTest {
     private val loopback: InetAddress = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
     private val fast = Timing(helloTries = 2, helloTimeoutMs = 400, pingEveryMs = 200, deadAfterMs = 700, retryAfterMs = 100)
 
+    @Test
+    fun theClientAnswersTheCookieWithTheSameHello() {
+        val sim = NodeSim.generate()
+        val node = start(FakeNode(sim))
+        val e = engineFor(node, sim, FakePlatform())
+        e.connect("FI", false)
+        waitFor(e, "on")
+        e.disconnect()
+        assertEquals(listOf(Wire.CLIENT_HELLO, Wire.HELLO_COOKIE), node.kinds.take(2))
+    }
+
     /** Answers hellos, PINGs and DATA (echoed back) like spv_node, from the vector-free NodeSim. */
     private class FakeNode(val sim: NodeSim, val impostor: Boolean = false) : Thread("fake-node") {
         val sock = DatagramSocket(0, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
         @Volatile var crypto: SessionCrypto? = null
         @Volatile var silent = false
         val hellos = AtomicInteger()
+        val kinds: MutableList<Int> = Collections.synchronizedList(mutableListOf())
+        private val cookieKey = Crypto.randomBytes(32)
+
+        /** As spv_node: a MAC of the sender's address (the time window is left out here). */
+        private fun cookieFor(a: java.net.SocketAddress): ByteArray =
+            Crypto.sha256(cookieKey, a.toString().toByteArray()).copyOf(Wire.COOKIE_LEN)
         val byes = AtomicInteger()
         val data: MutableList<ByteArray> = Collections.synchronizedList(mutableListOf())
 
@@ -59,14 +76,20 @@ class EngineTest {
                 }
                 if (silent) continue
                 val frame = buf.copyOf(p.length)
+                kinds += Wire.peekType(frame)
                 val reply: ByteArray? = when (Wire.peekType(frame)) {
-                    Wire.CLIENT_HELLO -> {
+                    // No work for a bare hello: only a cookie.
+                    Wire.CLIENT_HELLO -> Wire.packCookie(cookieFor(p.socketAddress))
+                    Wire.HELLO_COOKIE -> {
+                        val got = frame.copyOfRange(Wire.HEADER_LEN, Wire.HEADER_LEN + Wire.COOKIE_LEN)
+                        val hello = frame.copyOfRange(Wire.HEADER_LEN + Wire.COOKIE_LEN, frame.size)
+                        if (!got.contentEquals(cookieFor(p.socketAddress))) continue
                         hellos.incrementAndGet()
                         if (impostor) {
                             Wire.packServerHello(Crypto.randomBytes(256), Crypto.randomBytes(8), Crypto.randomBytes(12), Crypto.randomBytes(400))
                         } else {
                             try {
-                                val (r, c) = sim.complete(frame, Crypto.randomBytes(8), ip("10.77.0.2"), ip("10.77.0.1"), 1380)
+                                val (r, c) = sim.complete(hello, Crypto.randomBytes(8), ip("10.77.0.2"), ip("10.77.0.1"), 1380)
                                 crypto = c
                                 r
                             } catch (_: Exception) {

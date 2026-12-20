@@ -22,6 +22,11 @@ internal object Wire {
     const val PING = 0x04
     const val PONG = 0x05
     const val BYE = 0x06
+    /** Node to client: a 16-byte cookie, all a bare CLIENT_HELLO gets. */
+    const val COOKIE = 0x07
+    /** Client to node: the cookie, then the same CLIENT_HELLO frame. */
+    const val HELLO_COOKIE = 0x08
+    const val COOKIE_LEN = 16
 
     fun isSessionType(t: Int) = t == DATA || t == PING || t == PONG || t == BYE
 
@@ -30,7 +35,23 @@ internal object Wire {
         if (len < HEADER_LEN) return -1
         for (i in 0 until 4) if (data[i] != MAGIC[i]) return -1
         val t = data[4].toInt() and 0xff
-        return if (t in CLIENT_HELLO..BYE) t else -1
+        return if (t in CLIENT_HELLO..HELLO_COOKIE) t else -1
+    }
+
+    fun packCookie(cookie: ByteArray): ByteArray {
+        require(cookie.size == COOKIE_LEN) { "bad cookie" }
+        return cat(MAGIC, byteArrayOf(COOKIE.toByte()), cookie)
+    }
+
+    /** The cookie, or null when the frame is not exactly a COOKIE. */
+    fun parseCookie(data: ByteArray, len: Int = data.size): ByteArray? {
+        if (peekType(data, len) != COOKIE || len != HEADER_LEN + COOKIE_LEN) return null
+        return data.copyOfRange(HEADER_LEN, len)
+    }
+
+    fun packHelloCookie(cookie: ByteArray, clientHello: ByteArray): ByteArray {
+        require(cookie.size == COOKIE_LEN && peekType(clientHello) == CLIENT_HELLO) { "bad HELLO_COOKIE fields" }
+        return cat(MAGIC, byteArrayOf(HELLO_COOKIE.toByte()), cookie, clientHello)
     }
 
     fun packClientHello(clientPub: ByteArray, commit: ByteArray, hybrid: ByteArray, sig: ByteArray): ByteArray {

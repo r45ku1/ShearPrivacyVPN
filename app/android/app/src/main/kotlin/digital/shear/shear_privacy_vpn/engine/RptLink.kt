@@ -46,11 +46,24 @@ internal class RptLink private constructor(
                     if (stop.isSet) throw IOException("stopped")
                     val pending = Handshake.buildClientHello(node.public)
                     sock.send(DatagramPacket(pending.frame, pending.frame.size))
-                    val pkt = DatagramPacket(buf, buf.size)
+                    var pkt = DatagramPacket(buf, buf.size)
                     try {
                         sock.receive(pkt)
                     } catch (_: SocketTimeoutException) {
                         return@repeat
+                    }
+                    // The node answers a bare hello with a cookie only; the same hello goes
+                    // back with it, and only then does the node do the work.
+                    val cookie = Wire.parseCookie(buf, pkt.length)
+                    if (cookie != null) {
+                        val again = Wire.packHelloCookie(cookie, pending.frame)
+                        sock.send(DatagramPacket(again, again.size))
+                        pkt = DatagramPacket(buf, buf.size)
+                        try {
+                            sock.receive(pkt)
+                        } catch (_: SocketTimeoutException) {
+                            return@repeat
+                        }
                     }
                     if (Wire.peekType(buf, pkt.length) != Wire.SERVER_HELLO) return@repeat
                     val (crypto, params) = Handshake.clientFinishHello(pending, buf.copyOf(pkt.length))

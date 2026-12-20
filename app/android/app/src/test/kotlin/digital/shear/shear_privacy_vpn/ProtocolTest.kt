@@ -165,4 +165,24 @@ class ProtocolTest {
         assertEquals(256, c.commit.size)
         assertEquals(288, c.opening.export().size)
     }
+
+    @Test
+    fun theCookieFramesAreThePythonOnes() {
+        val cookie = ByteArray(16) { it.toByte() }
+        val c = Wire.packCookie(cookie)
+        assertEquals(Wire.COOKIE, Wire.peekType(c, c.size))
+        assertArrayEquals("RPT3".toByteArray() + byteArrayOf(7) + cookie, c)
+        assertArrayEquals(cookie, Wire.parseCookie(c))
+        assertNull(Wire.parseCookie(c + byteArrayOf(0)))
+        val hello = Handshake.buildClientHello(NODE.publicKey).frame
+        val hc = Wire.packHelloCookie(cookie, hello)
+        assertArrayEquals("RPT3".toByteArray() + byteArrayOf(8) + cookie + hello, hc)
+    }
+
+    @Test
+    fun theTunnelNeverLetsAppsBypassIt() {
+        // With the kill switch off too, no app may route around the tunnel.
+        val src = java.io.File("src/main/kotlin/digital/shear/shear_privacy_vpn/ShearVpnService.kt").readText()
+        assertFalse(src.contains("allowBypass("))
+    }
 }

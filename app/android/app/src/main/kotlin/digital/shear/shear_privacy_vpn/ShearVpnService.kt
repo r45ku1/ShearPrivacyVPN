@@ -98,7 +98,8 @@ class ShearVpnService : VpnService() {
             .addRoute("::", 0)
             // Reads poll with a timeout (see AndroidTun), so the descriptor stays non-blocking.
             .setBlocking(false)
-        if (!killSwitch) b.allowBypass()
+        // No app may route around the tunnel, kill switch or not: the kill switch
+        // decides only what happens while the tunnel is down.
         configureIntent()?.let { b.setConfigureIntent(it) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
         val pfd = try {
