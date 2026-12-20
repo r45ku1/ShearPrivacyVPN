@@ -36,6 +36,8 @@ from spv_engine.core import Engine  # noqa: E402
 from spv_engine.linux_net import TABLE, LinuxNet  # noqa: E402
 
 NS = "spv-e2e"
+# Services the node host runs (ssh, web, others): none may answer from the tunnel.
+HOST_PORTS = (22, 80, 443, 5355, 9478, 30303)
 CLONE_NEWNET = 0x40000000
 
 
@@ -116,6 +118,20 @@ def main() -> int:
         r = in_ns(scratch, "curl -s -6 -m 5 https://api64.ipify.org || echo blocked")
         results["ipv6_leaves"] = r.stdout.strip() not in ("", "blocked")
 
+        # From the tunnel the node host answers DNS on the gateway and nothing else: none
+        # of the host's own services, on the gateway or on its public address.
+        node_public = engine._session.sock.getpeername()[0] if engine._session else ""
+        reach = []
+        for addr in ("10.77.0.1", node_public):
+            for port in HOST_PORTS:
+                r = in_ns(scratch, f"timeout 4 bash -c '</dev/tcp/{addr}/{port}' 2>/dev/null && echo open || echo closed", 10)
+                reach.append(r.stdout.strip() == "open")
+        results["host_services_unreachable_from_tunnel"] = bool(node_public) and not any(reach)
+        # The control: the same probe sees the resolver's TCP port open, so "closed" means closed.
+        r = in_ns(scratch, "timeout 4 bash -c '</dev/tcp/10.77.0.1/53' 2>/dev/null && echo open || echo closed", 10)
+        results["probe_sees_gateway_dns_tcp"] = r.stdout.strip() == "open"
+        results["guard_blocks_doh_mdns_llmnr"] = "tcp dport 443 drop" in rules and "udp dport { 5353, 5355 } drop" in rules
+
         # Throughput, small: 5 MB through the tunnel.
         r = in_ns(scratch, "curl -s -4 -m 60 -o /dev/null -w '%{speed_download}' https://speed.cloudflare.com/__down?bytes=5000000", 70)
         try:
@@ -153,6 +169,9 @@ def main() -> int:
             and results.get("guard_blocks_dns_outside_tunnel")
             and results.get("guard_blocks_ipv6")
             and not results.get("ipv6_leaves")
+            and results.get("host_services_unreachable_from_tunnel")
+            and results.get("probe_sees_gateway_dns_tcp")
+            and results.get("guard_blocks_doh_mdns_llmnr")
             and results.get("disconnect_state") == "off"
             and results.get("tun_gone")
             and results.get("guard_gone")
