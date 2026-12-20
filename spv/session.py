@@ -51,6 +51,8 @@ class SessionCrypto:
 
     def __init__(self, session_id: bytes, key_out: bytes, key_in: bytes) -> None:
         self.session_id = session_id
+        self.key_out = key_out
+        self.key_in = key_in
         self._out = ChaCha20Poly1305(key_out)
         self._in = ChaCha20Poly1305(key_in)
         self._counter = 0
