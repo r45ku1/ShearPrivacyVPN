@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Shear Privacy VPN</string>
+    <string name="vpn_session">Shear Privacy VPN</string>
+    <string name="vpn_channel">VPN state</string>
+    <string name="vpn_connecting">Connecting…</string>
+    <string name="vpn_on">Connected to %1$s.</string>
+    <string name="vpn_lost">Link lost. Trying again; traffic stays in the tunnel.</string>
+    <string name="vpn_error">Could not connect. Open the app for details.</string>
+    <string name="vpn_off">Off.</string>
+    <string name="vpn_kill_switch_note">For the full kill switch, turn on Always-on VPN and Block connections without VPN in Android\'s VPN settings.</string>
+</resources>
