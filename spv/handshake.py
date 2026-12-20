@@ -65,12 +65,16 @@ def pack_hybrid(node_pub: ElGamalPublicKey, plaintext: bytes) -> bytes:
 def open_hybrid(node_priv, blob: bytes) -> bytes:
     if len(blob) < HYBRID_MIN:
         raise HandshakeError("hybrid blob too short")
-    ct = ElGamalCiphertext.import_bytes(blob[:512])
     from .elgamal import P
 
-    if not (1 < ct.c1 < P and 0 < ct.c2 < P):
-        raise HandshakeError("ciphertext out of range")
-    key = decrypt(node_priv, ct)
+    try:
+        ct = ElGamalCiphertext.import_bytes(blob[:512])
+        if not (1 < ct.c1 < P and 0 < ct.c2 < P):
+            raise HandshakeError("ciphertext out of range")
+        key = decrypt(node_priv, ct)
+    except ValueError as exc:
+        # Anyone can send a hello: a wrapped key that does not decode is a refusal, never a crash.
+        raise HandshakeError("bad wrapped key") from exc
     if len(key) != 32:
         raise HandshakeError("bad wrapped key")
     try:

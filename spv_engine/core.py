@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from spv.handshake import HandshakeError, TunnelParams, build_client_hello, client_finish_hello
 from spv.nodes import NodeEntry, node_for
 from spv.session import SessionCrypto
-from spv.wire import MsgType, peek_type
+from spv.wire import MsgType, WireError, pack_hello_cookie, parse_cookie, peek_type
 
 HELLO_TRIES = 3
 HELLO_TIMEOUT = 5.0
@@ -176,12 +176,25 @@ class _Session:
                 if stop.is_set():
                     raise OSError("stopped")
                 pending = build_client_hello(node.public)
-                sock.send(pending.frame)
-                try:
-                    reply = sock.recv(65535)
-                except socket.timeout:
-                    continue
-                if peek_type(reply) != MsgType.SERVER_HELLO:
+                frame = pending.frame
+                reply = None
+                # The node answers a bare hello with a cookie for this address; the same hello
+                # goes again with it (one more round trip, at most twice per try).
+                for _ in range(2):
+                    sock.send(frame)
+                    try:
+                        reply = sock.recv(65535)
+                    except socket.timeout:
+                        reply = None
+                        break
+                    if peek_type(reply) != MsgType.COOKIE:
+                        break
+                    try:
+                        frame = pack_hello_cookie(parse_cookie(reply), pending.frame)
+                    except WireError:
+                        reply = None
+                        break
+                if reply is None or peek_type(reply) != MsgType.SERVER_HELLO:
                     continue
                 crypto, params = client_finish_hello(pending, reply)
                 sock.settimeout(1.0)

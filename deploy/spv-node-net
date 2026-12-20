@@ -3,11 +3,17 @@
 # Run by shear-privacy-vpn-node.service as ExecStartPre (up) and ExecStopPost (down).
 # Every change is runtime only and is taken back by "down": nothing is made permanent,
 # and nothing that was there before is changed.
+#
+# From the tunnel, the host answers DNS on the gateway address and nothing else: the
+# guard table drops every other packet that comes in on the tunnel, and any packet
+# from a tunnel address that comes in on another interface (forged). Clients reach
+# the internet through the exit NAT, never the host itself.
 set -eu
 ACTION="${1:?up|down}"
 TUN="${SPV_TUN:-spv0}"
 NET="${SPV_NET:-10.77.0.0/24}"
 GW="${SPV_GW:-10.77.0.1/24}"
+GWIP="${GW%/*}"
 MTU="${SPV_MTU:-1380}"
 PORT="${SPV_PORT:?SPV_PORT}"
 RUN=/run/shear-privacy-vpn
@@ -23,15 +29,38 @@ up)
   ip link set "$TUN" mtu "$MTU" up
   sysctl -q -w net.ipv4.ip_forward=1
   if have_fw; then
-    fw --zone=trusted --add-interface="$TUN"
+    # The default zone forwards within itself; the tunnel joins it, with DNS from the
+    # tunnel subnet only, and the guard table below in front of everything.
+    fw --zone=public --add-interface="$TUN"
     fw --zone=public --add-port="$PORT/udp"
     fw --zone=public --add-rich-rule="rule family=ipv4 source address=$NET masquerade"
+    fw --zone=public --add-rich-rule="rule family=ipv4 source address=$NET destination address=$GWIP port port=53 protocol=udp accept"
+    fw --zone=public --add-rich-rule="rule family=ipv4 source address=$NET destination address=$GWIP port port=53 protocol=tcp accept"
+    nft -f - <<NFT
+table inet shear_privacy_vpn_guard {
+  chain input { type filter hook input priority -10; policy accept;
+    iifname "$TUN" ip daddr $GWIP udp dport 53 accept
+    iifname "$TUN" ip daddr $GWIP tcp dport 53 accept
+    iifname "$TUN" drop
+    iifname != "$TUN" ip saddr $NET drop
+  }
+  chain forward { type filter hook forward priority -10; policy accept;
+    iifname != "$TUN" ip saddr $NET drop
+  }
+}
+NFT
     echo firewalld > "$RUN/backend"
   else
     nft -f - <<NFT
 table ip shear_privacy_vpn {
-  chain input { type filter hook input priority -10; iifname "$TUN" udp dport 53 accept; iifname "$TUN" tcp dport 53 accept; udp dport $PORT accept; }
-  chain forward { type filter hook forward priority -10; iifname "$TUN" accept; oifname "$TUN" ct state established,related accept; }
+  chain input { type filter hook input priority -10;
+    iifname "$TUN" ip daddr $GWIP udp dport 53 accept
+    iifname "$TUN" ip daddr $GWIP tcp dport 53 accept
+    iifname "$TUN" drop
+    iifname != "$TUN" ip saddr $NET drop
+    udp dport $PORT accept
+  }
+  chain forward { type filter hook forward priority -10; iifname != "$TUN" ip saddr $NET drop; iifname "$TUN" accept; oifname "$TUN" ct state established,related accept; }
   chain post { type nat hook postrouting priority 100; ip saddr $NET oifname != "$TUN" masquerade; }
 }
 NFT
@@ -40,9 +69,12 @@ NFT
   ;;
 down)
   if [ "$(cat "$RUN/backend" 2>/dev/null)" = firewalld ]; then
+    nft delete table inet shear_privacy_vpn_guard 2>/dev/null || true
+    fw --zone=public --remove-rich-rule="rule family=ipv4 source address=$NET destination address=$GWIP port port=53 protocol=tcp accept" || true
+    fw --zone=public --remove-rich-rule="rule family=ipv4 source address=$NET destination address=$GWIP port port=53 protocol=udp accept" || true
     fw --zone=public --remove-rich-rule="rule family=ipv4 source address=$NET masquerade" || true
     fw --zone=public --remove-port="$PORT/udp" || true
-    fw --zone=trusted --remove-interface="$TUN" || true
+    fw --zone=public --remove-interface="$TUN" || true
   else
     nft delete table ip shear_privacy_vpn 2>/dev/null || true
   fi

@@ -13,9 +13,16 @@ the session frames:
 Every frame starts with MAGIC (4 bytes) and a type byte.
 
   CLIENT_HELLO  client_pub[32] commit[256] u32 hybrid_len hybrid[...] sig[64]
+  COOKIE        cookie[16]                      node -> client, the answer to a bare hello
+  HELLO_COOKIE  cookie[16] client_hello[...]    client -> node, the same hello with its cookie
   SERVER_HELLO  commit[256] session_id[8] nonce[12] sealed[...]
   DATA / PING / PONG / BYE
                 session_id[8] counter[u64 be] nonce[12] sealed[...]
+
+A node does no work for a bare CLIENT_HELLO: it answers with a COOKIE (a MAC of the
+sender's address and the time, 21 bytes, so nothing is amplified), and runs the
+handshake only for a HELLO_COOKIE whose cookie it made for that same address in the
+last minute. A forged source address therefore costs the node one MAC and nothing more.
 
 DATA carries one IP packet. PING is sent by the client and answered by PONG, both
 with an empty sealed body. BYE ends the session; its sealed body is empty.
@@ -33,6 +40,7 @@ NONCE_LEN = 12
 TAG_LEN = 16
 SESSION_HEAD = HEADER_LEN + SID_LEN + 8 + NONCE_LEN  # 33
 HYBRID_MIN = 512 + NONCE_LEN + TAG_LEN
+COOKIE_LEN = 16
 MAX_FRAME = 65535
 
 
@@ -43,6 +51,8 @@ class MsgType(IntEnum):
     PING = 0x04
     PONG = 0x05
     BYE = 0x06
+    COOKIE = 0x07
+    HELLO_COOKIE = 0x08
 
 
 SESSION_TYPES = (MsgType.DATA, MsgType.PING, MsgType.PONG, MsgType.BYE)
@@ -76,6 +86,30 @@ def parse_client_hello(data: bytes) -> tuple[bytes, bytes, bytes, bytes]:
     if hlen < HYBRID_MIN or len(body) != 292 + hlen + 64:
         raise WireError("bad CLIENT_HELLO length")
     return body[:32], body[32:288], body[292 : 292 + hlen], body[292 + hlen :]
+
+
+def pack_cookie(cookie: bytes) -> bytes:
+    if len(cookie) != COOKIE_LEN:
+        raise WireError("bad COOKIE")
+    return MAGIC + bytes([MsgType.COOKIE]) + cookie
+
+
+def parse_cookie(data: bytes) -> bytes:
+    if peek_type(data) != MsgType.COOKIE or len(data) != HEADER_LEN + COOKIE_LEN:
+        raise WireError("bad COOKIE")
+    return data[HEADER_LEN:]
+
+
+def pack_hello_cookie(cookie: bytes, client_hello: bytes) -> bytes:
+    if len(cookie) != COOKIE_LEN or peek_type(client_hello) != MsgType.CLIENT_HELLO:
+        raise WireError("bad HELLO_COOKIE fields")
+    return MAGIC + bytes([MsgType.HELLO_COOKIE]) + cookie + client_hello
+
+
+def parse_hello_cookie(data: bytes) -> tuple[bytes, bytes]:
+    if peek_type(data) != MsgType.HELLO_COOKIE or len(data) < HEADER_LEN + COOKIE_LEN + HEADER_LEN:
+        raise WireError("bad HELLO_COOKIE")
+    return data[HEADER_LEN : HEADER_LEN + COOKIE_LEN], data[HEADER_LEN + COOKIE_LEN :]
 
 
 def pack_server_hello(commit: bytes, session_id: bytes, nonce: bytes, sealed: bytes) -> bytes:

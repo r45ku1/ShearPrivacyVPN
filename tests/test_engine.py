@@ -7,23 +7,22 @@ import time
 import unittest
 
 from spv.elgamal import generate_keypair
-from spv.handshake import TunnelParams, node_complete_hello
 from spv.nodes import NodeEntry
 from spv.wire import MsgType, peek_type
 from spv_engine.core import Engine
+from spv_node.server import Node
 
 KEY = generate_keypair()
 NODE = NodeEntry("FI", "Finland", "node.test", 44044, KEY.public.export().hex())
-PARAMS = TunnelParams("10.77.0.2", "10.77.0.1", 1380)
 
 
 class MemorySocket:
-    """A UDP socket whose far end is the node in memory."""
+    """A UDP socket whose far end is a real node (spv_node.server.Node) in memory."""
 
     def __init__(self, answer=True):
         self.answer = answer
+        self.node = Node(KEY, "10.77.0.0/24", 1380)
         self.inbox: list[bytes] = []
-        self.crypto = None
         self.timeout = None
         self.closed = False
         self.sent: list[int] = []
@@ -35,16 +34,9 @@ class MemorySocket:
         self.timeout = t
 
     def send(self, frame):
-        kind = peek_type(frame)
-        self.sent.append(kind)
-        if kind == MsgType.CLIENT_HELLO and self.answer:
-            r = node_complete_hello(KEY, frame, os.urandom(8), PARAMS)
-            self.crypto = r.crypto
-            self.inbox.append(r.reply)
-        elif self.crypto is not None:
-            opened = self.crypto.open(frame)
-            if opened and opened[0] == MsgType.PING:
-                self.inbox.append(self.crypto.seal(MsgType.PONG, b""))
+        self.sent.append(peek_type(frame))
+        if self.answer:
+            self.node.on_udp(frame, ("192.0.2.1", 40000), lambda f, a: self.inbox.append(f), lambda p: None)
         return len(frame)
 
     def recv(self, n):
@@ -144,6 +136,20 @@ class EngineRun(unittest.TestCase):
             core.HELLO_TIMEOUT = old
         self.assertEqual(st["error"], "The Finland node did not answer.")
         self.assertEqual(net.calls, [])
+
+    def test_the_client_answers_the_cookie_with_the_same_hello(self):
+        socks = []
+
+        def mk():
+            socks.append(MemorySocket())
+            return socks[-1]
+
+        net = Net()
+        e = Engine(net, catalog=[NODE], resolve=lambda h: "192.0.2.1", make_socket=mk)
+        e.connect("FI")
+        self.assertEqual(wait_for(e, {"on"})["state"], "on")
+        e.disconnect()
+        self.assertEqual(socks[0].sent[:2], [MsgType.CLIENT_HELLO, MsgType.HELLO_COOKIE])
 
     def test_only_finland(self):
         self.assertEqual(make(Net()).connect("SE")["state"], "error")
