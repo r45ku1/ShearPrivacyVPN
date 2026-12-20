@@ -1,9 +1,12 @@
 import http.client
 import json
+import socket
 import threading
+import time
 import unittest
 
 from spv_engine.control import ControlServer, new_pairing_code, normalise_code
+from spv_engine.control import MAX_CLIENTS, TIMEOUT as CONTROL_TIMEOUT
 
 
 class FakeEngine:
@@ -80,6 +83,60 @@ class Control(unittest.TestCase):
         # The reply goes first and the engine is told to stop after it (so the reply is never cut
         # off by the process ending): wait for that signal rather than racing it.
         self.assertTrue(self.quit.wait(2.0))
+
+    # ---- limits: one Host, no Origin, timeouts, four clients
+
+    def raw(self, text: bytes, timeout=3.0) -> bytes:
+        c = socket.create_connection(("127.0.0.1", self.srv.port), timeout=timeout)
+        try:
+            c.sendall(text)
+            out = b""
+            while True:
+                chunk = c.recv(4096)
+                if not chunk:
+                    return out
+                out += chunk
+        finally:
+            c.close()
+
+    def test_a_request_from_a_web_page_is_refused(self):
+        h = f"127.0.0.1:{self.srv.port}"
+        got = self.raw(f"GET /v1/status HTTP/1.1\r\nHost: {h}\r\nOrigin: https://evil.example\r\n"
+                       f"Authorization: Bearer {self.code}\r\nConnection: close\r\n\r\n".encode())
+        self.assertTrue(got.startswith(b"HTTP/1.0 403") or got.startswith(b"HTTP/1.1 403"), got[:40])
+
+    def test_two_host_headers_are_refused(self):
+        h = f"127.0.0.1:{self.srv.port}"
+        got = self.raw(f"GET /v1/hello HTTP/1.1\r\nHost: {h}\r\nHost: evil.example\r\nConnection: close\r\n\r\n".encode())
+        self.assertIn(b" 403 ", got[:20])
+
+    def test_an_idle_connection_is_closed(self):
+        c = socket.create_connection(("127.0.0.1", self.srv.port), timeout=10)
+        t = time.monotonic()
+        try:
+            self.assertEqual(c.recv(10), b"")  # the server hangs up on a client that says nothing
+        finally:
+            c.close()
+        self.assertLess(time.monotonic() - t, CONTROL_TIMEOUT + 3)
+
+    def test_at_most_four_clients_at_once(self):
+        idle = [socket.create_connection(("127.0.0.1", self.srv.port), timeout=10) for _ in range(MAX_CLIENTS)]
+        try:
+            with self.assertRaises((OSError, http.client.HTTPException)):
+                self.req("GET", "/v1/hello")
+        finally:
+            for c in idle:
+                c.close()
+        # The slots come back as each handler sees its client go (not on a timer).
+        end = time.monotonic() + 5.0
+        while True:
+            try:
+                self.assertEqual(self.req("GET", "/v1/hello")[0], 200)
+                break
+            except (OSError, http.client.HTTPException):
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.05)
 
     def test_kill_switch_must_be_true_not_truthy(self):
         self.req("POST", "/v1/connect", {"killSwitch": "yes"}, code=self.code)

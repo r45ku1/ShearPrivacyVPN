@@ -11,11 +11,15 @@ by the app on this device and shown to the user, who pastes it into the vortice.
 
 What keeps other programs and web pages out:
   - it listens on 127.0.0.1 only;
-  - the Host header must be the loopback address and port (no DNS rebinding);
+  - the Host header must be the loopback address and port (no DNS rebinding), and
+    there must be exactly one;
+  - a request with an Origin header (one a browser made) is refused;
   - a browser page cannot add the Authorization header across origins without a
     preflight, and the API answers no preflight (no CORS);
   - POST bodies must be application/json;
-  - the pairing code is compared in constant time.
+  - the pairing code is compared in constant time;
+  - a connection that says nothing is closed after 5 s, and at most 4 are served at
+    once (a fifth is closed at once), so no local program can tie the engine up.
 Nothing is logged.
 """
 
@@ -24,11 +28,14 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 API = 1
 DEFAULT_PORT = 47830
 MAX_BODY = 4096
+TIMEOUT = 5.0     # seconds a connection may sit without finishing its request
+MAX_CLIENTS = 4   # connections served at once
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -51,14 +58,32 @@ class ControlServer(ThreadingHTTPServer):
         self.code = normalise_code(pairing_code)
         if len(self.code) != 24:
             raise ValueError("pairing code must be 24 characters")
-        self.port = port
+        self._slots = threading.BoundedSemaphore(MAX_CLIENTS)
         super().__init__(("127.0.0.1", port), _Handler)
+        self.port = self.server_address[1]
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)  # full: no thread, no answer
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class _Handler(BaseHTTPRequestHandler):
     server: ControlServer
     server_version = "spv"
     sys_version = ""
+    timeout = TIMEOUT  # the socket's timeout: a silent client is dropped
 
     def log_message(self, *args) -> None:  # no logs
         return
@@ -73,7 +98,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _host_ok(self) -> bool:
-        return self.headers.get("Host", "") in (f"127.0.0.1:{self.server.port}", f"localhost:{self.server.port}")
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or self.headers.get("Origin") is not None:
+            return False  # a second Host, or a browser's request
+        return hosts[0] in (f"127.0.0.1:{self.server.port}", f"localhost:{self.server.port}")
 
     def _authed(self) -> bool:
         got = self.headers.get("Authorization", "")

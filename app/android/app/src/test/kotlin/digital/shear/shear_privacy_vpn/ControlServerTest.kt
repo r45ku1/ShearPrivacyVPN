@@ -113,6 +113,36 @@ class ControlServerTest {
     }
 
     @Test
+    fun aRequestFromAWebPageIsRefused() {
+        // A browser adds Origin; the vortice and the app never do.
+        assertEquals(403, call("GET", "/v1/status", extra = "Origin: https://evil.example\r\n").status)
+        assertEquals(403, call("POST", "/v1/connect", extra = "Origin: null\r\n", body = "{}").status)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun anIdleConnectionIsClosedAndAtMostFourAreServed() {
+        val lo = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val idle = (1..ControlServer.MAX_CLIENTS).map { Socket(lo, port).also { it.soTimeout = 10_000 } }
+        try {
+            Thread.sleep(300)
+            // A fifth is closed at once, unanswered.
+            Socket(lo, port).use { s ->
+                s.soTimeout = 3000
+                assertEquals(-1, s.getInputStream().read())
+            }
+            // The silent four are dropped after the timeout.
+            val t = System.currentTimeMillis()
+            assertEquals(-1, idle[0].getInputStream().read())
+            assertTrue(System.currentTimeMillis() - t < ControlServer.TIMEOUT_MS + 3000)
+        } finally {
+            idle.forEach { it.close() }
+        }
+        Thread.sleep(300)
+        assertEquals(200, call("GET", "/v1/hello", auth = null).status)
+    }
+
+    @Test
     fun theCodeIsNeeded() {
         assertEquals(401, call("GET", "/v1/status", auth = null).status)
         assertEquals(401, call("GET", "/v1/status", auth = "Bearer ABCD-EFGH-JKLM-NPQR-STUV-WXYA").status)

@@ -31,11 +31,15 @@ internal interface ControlTarget {
  *
  * What keeps other apps and web pages out:
  *  - it listens on 127.0.0.1 only, and drops a peer that is not loopback;
- *  - the Host header must be the loopback address and port (no DNS rebinding);
+ *  - the Host header must be the loopback address and port (no DNS rebinding), and
+ *    there must be exactly one;
+ *  - a request with an Origin header (one a browser made) is refused;
  *  - a browser page cannot add the Authorization header across origins without a
  *    preflight, and the API answers no preflight (no CORS, OPTIONS is refused);
  *  - POST bodies must be application/json, at most 4096 bytes;
- *  - the pairing code is compared in constant time.
+ *  - the pairing code is compared in constant time;
+ *  - a connection that says nothing is closed after 5 s, and at most 4 are served at
+ *    once (a fifth is closed at once).
  * Nothing is logged and nothing is written.
  */
 internal class ControlServer(private val target: ControlTarget, pairingCode: String, private val port: Int = DEFAULT_PORT) {
@@ -110,7 +114,7 @@ internal class ControlServer(private val target: ControlTarget, pairingCode: Str
 
     private fun serve(c: Socket) {
         try {
-            c.soTimeout = 5000
+            c.soTimeout = TIMEOUT_MS
             c.tcpNoDelay = true
             val req = readRequest(c.getInputStream())
             val (status, body) = if (req == null) Pair(400, mapOf("error" to "request")) else handle(req)
@@ -184,7 +188,7 @@ internal class ControlServer(private val target: ControlTarget, pairingCode: Str
 
     private fun hostOk(r: Request): Boolean {
         val hosts = r.headers["host"] ?: return false
-        if (hosts.size != 1) return false
+        if (hosts.size != 1 || r.headers.containsKey("origin")) return false
         val p = boundPort
         return hosts[0] == "127.0.0.1:$p" || hosts[0] == "localhost:$p"
     }
@@ -263,6 +267,7 @@ internal class ControlServer(private val target: ControlTarget, pairingCode: Str
         const val MAX_BODY = 4096
         const val MAX_HEAD = 8192
         const val MAX_CLIENTS = 4
+        const val TIMEOUT_MS = 5000
         const val CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
         /** Dashes, spaces and case are ignored. */
