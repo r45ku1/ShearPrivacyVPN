@@ -77,7 +77,9 @@ class Control(unittest.TestCase):
         self.assertEqual(self.req("POST", "/v1/disconnect", {}, code=self.code)[0], 200)
         self.assertEqual(self.req("POST", "/v1/quit", {}, code=self.code)[0], 200)
         self.assertEqual(self.engine.calls, [("connect", "FI", True), ("disconnect",), ("disconnect",)])
-        self.assertTrue(self.quit.is_set())
+        # The reply goes first and the engine is told to stop after it (so the reply is never cut
+        # off by the process ending): wait for that signal rather than racing it.
+        self.assertTrue(self.quit.wait(2.0))
 
     def test_kill_switch_must_be_true_not_truthy(self):
         self.req("POST", "/v1/connect", {"killSwitch": "yes"}, code=self.code)
