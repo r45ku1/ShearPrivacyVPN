@@ -42,6 +42,7 @@ and their output is discarded.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import ipaddress
 import platform
 import socket
@@ -51,6 +52,8 @@ import threading
 import time
 from pathlib import Path
 
+from .leaks import DOH_PORT, DOH_RESOLVERS_V4, LOCAL_NAME_PORTS
+
 ADAPTER_NAME = "Shear Privacy VPN"
 TUNNEL_TYPE = "ShearPrivacyVPN"
 # Fixed so Windows sees the same network each time (no new network-profile entry per connect).
@@ -59,6 +62,9 @@ ADAPTER_GUID = "{1200F1F6-D76C-4A60-94E0-BA3E029FAFDC}"
 # Every guard rule has this one name (netsh allows many rules with one name), so a single
 # "delete rule name=..." removes the whole guard; the description says what each rule is.
 RULE_NAME = "Shear Privacy VPN"
+# Two names, so a guard that must change (a new tunnel address after a reconnect) is
+# replaced with no gap: the new set goes up under the other name before the old goes.
+RULE_NAMES = (RULE_NAME, f"{RULE_NAME} 2")
 RULE_PREFIX = f"{RULE_NAME} -"
 TUNNEL_NET = ipaddress.IPv4Network("10.77.0.0/24")
 GATEWAY = "10.77.0.1"
@@ -77,8 +83,21 @@ RULE_IPV6 = f"{RULE_PREFIX} IPv6"
 RULE_KS_IPV4 = f"{RULE_PREFIX} kill switch IPv4"
 RULE_KS_NODE_TCP = f"{RULE_PREFIX} kill switch node TCP"
 RULE_KS_NODE_UDP = f"{RULE_PREFIX} kill switch node UDP"
+RULE_KS_NODE_ICMP = f"{RULE_PREFIX} kill switch node ICMP"
+RULE_DOH_TCP = f"{RULE_PREFIX} DNS over HTTPS TCP outside tunnel"
+RULE_DOH_UDP = f"{RULE_PREFIX} DNS over HTTPS UDP outside tunnel"
+RULE_LOCAL_NAMES = f"{RULE_PREFIX} mDNS and LLMNR"
 ALL_RULES = (RULE_DNS_UDP, RULE_DNS_TCP, RULE_DNS_GW_UDP, RULE_DNS_GW_TCP, RULE_IPV6,
-             RULE_KS_IPV4, RULE_KS_NODE_TCP, RULE_KS_NODE_UDP)
+             RULE_DOH_TCP, RULE_DOH_UDP, RULE_LOCAL_NAMES,
+             RULE_KS_IPV4, RULE_KS_NODE_TCP, RULE_KS_NODE_UDP, RULE_KS_NODE_ICMP)
+
+# Wintun 0.14.1, as tools/fetch_wintun.py fetches it: loaded only if the file is exactly this.
+WINTUN_SHA256 = {
+    "amd64": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+    "arm64": "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80",
+}
+# The only programs the engine runs, always from the system folder.
+SYSTEM_TOOLS = ("netsh", "route", "ipconfig")
 
 ROUTE_METRIC = 5
 NODE_ROUTE_METRIC = 1
@@ -147,39 +166,53 @@ def ports_except(port: int) -> str:
 
 # ---------------------------------------------------------------- command builders (pure)
 
-def _rule(what: str, **spec: str) -> list[str]:
-    argv = ["netsh", "advfirewall", "firewall", "add", "rule", f"name={RULE_NAME}", f"description={what}",
+def _rule(what: str, name: str = RULE_NAME, **spec: str) -> list[str]:
+    argv = ["netsh", "advfirewall", "firewall", "add", "rule", f"name={name}", f"description={what}",
             "dir=out", "action=block"]
     argv += [f"{k}={v}" for k, v in spec.items()]
     return argv + ["profile=any", "enable=yes"]
 
 
-def guard_commands(node_ip: str, node_port: int, kill_switch: bool) -> list[list[str]]:
-    """The leak-guard rules, in the order they go up."""
+def guard_commands(node_ip: str, node_port: int, kill_switch: bool, vpn_ip: str,
+                   name: str = RULE_NAME) -> list[list[str]]:
+    """The leak-guard rules, in the order they go up. "Outside the tunnel" is any local
+    address but this tunnel's own (vpn_ip), so another interface holding a 10.77.0.x
+    address is outside it too (and apply() refuses to connect while one does)."""
     _check_node(node_ip, node_port)
+    me = ipaddress.IPv4Address(vpn_ip)
+    if me not in TUNNEL_NET or str(me) == GATEWAY or me in (TUNNEL_NET.network_address, TUNNEL_NET.broadcast_address):
+        raise OSError("The Finland node sent tunnel settings this app does not use.")
     not_gw = ipv4_except(f"{GATEWAY}/32") + "," + ipv6_except(IPV6_NOT_ROUTED)
-    outside = ipv4_except(str(TUNNEL_NET))
+    outside = ipv4_except(f"{vpn_ip}/32")
+    doh = ",".join(DOH_RESOLVERS_V4)
+    r = lambda what, **kw: _rule(what, name=name, **kw)  # noqa: E731
     cmds = [
-        _rule(RULE_DNS_UDP, protocol="udp", remoteport=DNS_PORTS, remoteip=not_gw),
-        _rule(RULE_DNS_TCP, protocol="tcp", remoteport=DNS_PORTS, remoteip=not_gw),
-        _rule(RULE_DNS_GW_UDP, protocol="udp", remoteport=DNS_PORTS, remoteip=GATEWAY, localip=outside),
-        _rule(RULE_DNS_GW_TCP, protocol="tcp", remoteport=DNS_PORTS, remoteip=GATEWAY, localip=outside),
-        _rule(RULE_IPV6, protocol="any", remoteip=ipv6_except(IPV6_NOT_ROUTED, *IPV6_ALLOWED)),
+        r(RULE_DNS_UDP, protocol="udp", remoteport=DNS_PORTS, remoteip=not_gw),
+        r(RULE_DNS_TCP, protocol="tcp", remoteport=DNS_PORTS, remoteip=not_gw),
+        r(RULE_DNS_GW_UDP, protocol="udp", remoteport=DNS_PORTS, remoteip=GATEWAY, localip=outside),
+        r(RULE_DNS_GW_TCP, protocol="tcp", remoteport=DNS_PORTS, remoteip=GATEWAY, localip=outside),
+        r(RULE_IPV6, protocol="any", remoteip=ipv6_except(IPV6_NOT_ROUTED, *IPV6_ALLOWED)),
+        r(RULE_DOH_TCP, protocol="tcp", remoteport=str(DOH_PORT), remoteip=doh, localip=outside),
+        r(RULE_DOH_UDP, protocol="udp", remoteport=str(DOH_PORT), remoteip=doh, localip=outside),
+        r(RULE_LOCAL_NAMES, protocol="udp", remoteport=",".join(str(p) for p in LOCAL_NAME_PORTS)),
     ]
     if kill_switch:
         cmds += [
-            _rule(RULE_KS_IPV4, protocol="any", localip=outside,
-                  remoteip=ipv4_except(f"{node_ip}/32", str(TUNNEL_NET), str(LOOPBACK4))),
-            _rule(RULE_KS_NODE_TCP, protocol="tcp", localip=outside, remoteip=node_ip),
-            _rule(RULE_KS_NODE_UDP, protocol="udp", localip=outside, remoteip=node_ip,
-                  remoteport=ports_except(node_port)),
+            r(RULE_KS_IPV4, protocol="any", localip=outside,
+              remoteip=ipv4_except(f"{node_ip}/32", f"{GATEWAY}/32", str(LOOPBACK4))),
+            # To the node itself, outside the tunnel: its RPT port only. (Other IP protocols
+            # need raw sockets, which only an administrator can open.)
+            r(RULE_KS_NODE_TCP, protocol="tcp", localip=outside, remoteip=node_ip),
+            r(RULE_KS_NODE_UDP, protocol="udp", localip=outside, remoteip=node_ip,
+              remoteport=ports_except(node_port)),
+            r(RULE_KS_NODE_ICMP, protocol="icmpv4", localip=outside, remoteip=node_ip),
         ]
     return cmds
 
 
 def guard_down_commands() -> list[list[str]]:
-    """Removes the guard, and any a crashed run left: one call, by the shared name."""
-    return [["netsh", "advfirewall", "firewall", "delete", "rule", f"name={RULE_NAME}"]]
+    """Removes the guard, and any a crashed run left: one call per rule-set name."""
+    return [["netsh", "advfirewall", "firewall", "delete", "rule", f"name={n}"] for n in RULE_NAMES]
 
 
 _FW_LOCAL = "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\"
@@ -319,8 +352,28 @@ def dword_to_ip(v: int) -> str:
 
 # ---------------------------------------------------------------- running commands
 
+def system_dir() -> Path:
+    """The Windows system folder, asked of Windows itself (not of an environment variable)."""
+    if sys.platform != "win32":
+        return Path("C:/Windows/System32")
+    buf = ctypes.create_unicode_buffer(260)
+    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+    if not 0 < n < len(buf):
+        raise OSError("The Windows system folder could not be found.")
+    return Path(buf.value)
+
+
+def _sysdll(name: str):
+    """A system DLL by its full path, never by the search order (the app folder is writable)."""
+    return ctypes.WinDLL(str(system_dir() / f"{name}.dll"), use_last_error=True)
+
+
 def run(argv: list[str], check: bool = True) -> int:
-    """Runs a console tool with no window; output is discarded, nothing reaches a file."""
+    """Runs one of the system's own tools with no window; output is discarded, nothing
+    reaches a file. The engine is elevated, so the tool is named by its full System32 path."""
+    if not argv or argv[0] not in SYSTEM_TOOLS:
+        raise OSError("The engine runs only the system's own network tools.")
+    argv = [str(system_dir() / f"{argv[0]}.exe"), *argv[1:]]
     try:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0, timeout=CMD_TIMEOUT)
@@ -378,11 +431,93 @@ class _LUID(ctypes.Structure):
     _fields_ = [("Value", ctypes.c_uint64)]
 
 
-def load_wintun(path: Path | None = None):
-    """Loads wintun.dll and binds exactly the WINTUN_API functions, with their wintun.h signatures."""
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ = 0x00000001
+_OPEN_EXISTING = 3
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+def _open_read_only_locked(path: Path):
+    """The file opened so that nobody can write, rename or delete it while it is held."""
     from ctypes import wintypes as w
 
-    dll = ctypes.WinDLL(str(path or wintun_dll_path()), use_last_error=True)
+    k32 = ctypes.windll.kernel32
+    k32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+    k32.CreateFileW.restype = w.HANDLE
+    h = k32.CreateFileW(str(path), _GENERIC_READ, _FILE_SHARE_READ, None, _OPEN_EXISTING, 0, None)
+    if not h or h == _INVALID_HANDLE:
+        raise OSError("wintun.dll is missing from the app folder.")
+    return h
+
+
+def _read_handle(h) -> bytes:
+    from ctypes import wintypes as w
+
+    k32 = ctypes.windll.kernel32
+    out = bytearray()
+    buf = ctypes.create_string_buffer(1 << 16)
+    got = w.DWORD(0)
+    while True:
+        if not k32.ReadFile(w.HANDLE(h), buf, len(buf), ctypes.byref(got), None):
+            raise OSError("wintun.dll could not be read.")
+        if got.value == 0:
+            return bytes(out)
+        out += buf.raw[: got.value]
+
+
+def authenticode_valid(path: Path, handle=None) -> bool:
+    """Whether Windows trusts the file's Authenticode signature (WinVerifyTrust, offline)."""
+    from ctypes import wintypes as w
+
+    class WINTRUST_FILE_INFO(ctypes.Structure):
+        _fields_ = [("cbStruct", w.DWORD), ("pcwszFilePath", w.LPCWSTR), ("hFile", w.HANDLE),
+                    ("pgKnownSubject", ctypes.c_void_p)]
+
+    class WINTRUST_DATA(ctypes.Structure):
+        _fields_ = [("cbStruct", w.DWORD), ("pPolicyCallbackData", ctypes.c_void_p),
+                    ("pSIPClientData", ctypes.c_void_p), ("dwUIChoice", w.DWORD),
+                    ("fdwRevocationChecks", w.DWORD), ("dwUnionChoice", w.DWORD),
+                    ("pFile", ctypes.POINTER(WINTRUST_FILE_INFO)), ("dwStateAction", w.DWORD),
+                    ("hWVTStateData", w.HANDLE), ("pwszURLReference", w.LPWSTR), ("dwProvFlags", w.DWORD),
+                    ("dwUIContext", w.DWORD), ("pSignatureSettings", ctypes.c_void_p)]
+
+    action = _GUID.parse("{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}")  # WINTRUST_ACTION_GENERIC_VERIFY_V2
+    fi = WINTRUST_FILE_INFO(ctypes.sizeof(WINTRUST_FILE_INFO), str(path), handle, None)
+    data = WINTRUST_DATA()
+    data.cbStruct = ctypes.sizeof(WINTRUST_DATA)
+    data.dwUIChoice = 2            # WTD_UI_NONE
+    data.fdwRevocationChecks = 0   # WTD_REVOKE_NONE
+    data.dwUnionChoice = 1         # WTD_CHOICE_FILE
+    data.pFile = ctypes.pointer(fi)
+    data.dwStateAction = 1         # WTD_STATEACTION_VERIFY
+    data.dwProvFlags = 0x1000      # WTD_CACHE_ONLY_URL_RETRIEVAL: nothing goes on the network
+    fn = _sysdll("wintrust").WinVerifyTrust
+    fn.argtypes = [w.HWND, ctypes.POINTER(_GUID), ctypes.POINTER(WINTRUST_DATA)]
+    fn.restype = ctypes.c_long
+    status = fn(None, ctypes.byref(action), ctypes.byref(data))
+    data.dwStateAction = 2         # WTD_STATEACTION_CLOSE
+    fn(None, ctypes.byref(action), ctypes.byref(data))
+    return status == 0
+
+
+def load_wintun(path: Path | None = None):
+    """Loads wintun.dll and binds exactly the WINTUN_API functions, with their wintun.h
+    signatures. The engine runs elevated, so the DLL is loaded only if it is exactly the
+    pinned Wintun build (sha256) and Windows trusts its signature, and it is held locked
+    against writes from that check until it is loaded."""
+    from ctypes import wintypes as w
+
+    path = Path(path or wintun_dll_path())
+    h = _open_read_only_locked(path)
+    try:
+        digest = hashlib.sha256(_read_handle(h)).hexdigest()
+        if digest != WINTUN_SHA256.get(_arch()):
+            raise OSError("wintun.dll in the app folder is not the Wintun build this app ships. Reinstall the app.")
+        if not authenticode_valid(path, h):
+            raise OSError("wintun.dll in the app folder is not the Wintun build this app ships. Reinstall the app.")
+        dll = ctypes.WinDLL(str(path), use_last_error=True)
+    finally:
+        ctypes.windll.kernel32.CloseHandle(w.HANDLE(h))
     vp, u8p = ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte)
     sig = {
         "WintunCreateAdapter": ([w.LPCWSTR, w.LPCWSTR, ctypes.POINTER(_GUID)], vp),
@@ -411,7 +546,7 @@ def load_wintun(path: Path | None = None):
 def _luid_to_index(luid: int) -> int:
     from ctypes import wintypes as w
 
-    iph = ctypes.WinDLL("iphlpapi")
+    iph = _sysdll("iphlpapi")
     conv = iph.ConvertInterfaceLuidToIndex
     conv.argtypes = [ctypes.POINTER(_LUID), ctypes.POINTER(w.DWORD)]
     conv.restype = w.DWORD
@@ -556,7 +691,7 @@ def best_route(dest: str) -> tuple[str, int]:
     from ctypes import wintypes as w
 
     row = Row()
-    fn = ctypes.WinDLL("iphlpapi").GetBestRoute
+    fn = _sysdll("iphlpapi").GetBestRoute
     fn.argtypes = [w.DWORD, w.DWORD, ctypes.POINTER(Row)]
     fn.restype = w.DWORD
     if fn(ip_to_dword(dest), 0, ctypes.byref(row)) != 0 or not row.ifindex:
@@ -568,7 +703,7 @@ def default_routes() -> list[tuple[str, str, str, int, int]]:
     from ctypes import wintypes as w
 
     Row = _forward_row_type()
-    fn = ctypes.WinDLL("iphlpapi").GetIpForwardTable
+    fn = _sysdll("iphlpapi").GetIpForwardTable
     fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(w.ULONG), w.BOOL]
     fn.restype = w.DWORD
     size = w.ULONG(0)
@@ -581,6 +716,28 @@ def default_routes() -> list[tuple[str, str, str, int, int]]:
     rows = (Row * count).from_buffer(buf, ctypes.sizeof(w.DWORD))
     return [(dword_to_ip(r.dest), dword_to_ip(r.mask), dword_to_ip(r.nexthop), int(r.ifindex), int(r.metric1))
             for r in rows]
+
+
+def ipv4_addresses() -> list[tuple[str, int]]:
+    """Every IPv4 address on this PC, with its interface index (GetIpAddrTable)."""
+    from ctypes import wintypes as w
+
+    class MIB_IPADDRROW(ctypes.Structure):
+        _fields_ = [("addr", w.DWORD), ("index", w.DWORD), ("mask", w.DWORD), ("bcast", w.DWORD),
+                    ("reasm", w.DWORD), ("unused", ctypes.c_ushort), ("type", ctypes.c_ushort)]
+
+    fn = _sysdll("iphlpapi").GetIpAddrTable
+    fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(w.ULONG), w.BOOL]
+    fn.restype = w.DWORD
+    size = w.ULONG(0)
+    fn(None, ctypes.byref(size), False)
+    buf = ctypes.create_string_buffer(size.value + 8 * ctypes.sizeof(MIB_IPADDRROW))
+    size = w.ULONG(len(buf))
+    if fn(buf, ctypes.byref(size), False) != 0:
+        raise OSError("This PC's addresses could not be read.")
+    count = w.DWORD.from_buffer(buf).value
+    rows = (MIB_IPADDRROW * count).from_buffer(buf, ctypes.sizeof(w.DWORD))
+    return [(dword_to_ip(r.addr), int(r.index)) for r in rows]
 
 
 def route_to_node(node_ip: str, tunnel_if: int | None) -> tuple[str, int]:
@@ -605,9 +762,11 @@ class WindowsNet:
     """runner, open_tun and find_route are the system hooks (tests pass fakes)."""
 
     def __init__(self, runner=run, open_tun=None, find_route=route_to_node, repin_every: float = REPIN_EVERY,
-                 firewall_on=firewall_enabled):
+                 firewall_on=firewall_enabled, addresses=ipv4_addresses):
         self._run = runner
         self._firewall_on = firewall_on
+        self._addresses = addresses
+        self._guard_name: str | None = None  # which rule set is up
         self._open_tun = open_tun or WintunTun.open
         self._find_route = find_route
         self._repin_every = repin_every
@@ -631,20 +790,28 @@ class WindowsNet:
             for cmd in guard_down_commands():
                 self._run(cmd, check=False)
 
-    def _guard_up(self, node_ip: str, node_port: int, kill_switch: bool) -> None:
-        spec = (node_ip, int(node_port), bool(kill_switch))
+    def _guard_up(self, node_ip: str, node_port: int, kill_switch: bool, vpn_ip: str) -> None:
+        spec = (node_ip, int(node_port), bool(kill_switch), vpn_ip)
         if self._guard_spec == spec:
             return
-        cmds = guard_commands(node_ip, node_port, kill_switch)
         self._guard_touched = True
+        if self._guard_name is None:
+            for cmd in guard_down_commands():  # a crashed run's rules, if any (no rule: exit 1, fine)
+                self._run(cmd, check=False)
+            if not self._firewall_on():
+                raise OSError("Windows Firewall is off, so the leak guard cannot work. Turn it on, then connect.")
+            for cmd in guard_commands(node_ip, node_port, kill_switch, vpn_ip, RULE_NAMES[0]):
+                self._run(cmd, check=True)
+            self._guard_name, self._guard_spec = RULE_NAMES[0], spec
+            return
+        # A guard is up and must change: the new set first, then the old one goes.
+        old = self._guard_name
+        new = RULE_NAMES[1] if old == RULE_NAMES[0] else RULE_NAMES[0]
         self._guard_spec = None
-        for cmd in guard_down_commands():  # a crashed run's rules, if any (no rule: exit 1, fine)
-            self._run(cmd, check=False)
-        if not self._firewall_on():
-            raise OSError("Windows Firewall is off, so the leak guard cannot work. Turn it on, then connect.")
-        for cmd in cmds:
+        for cmd in guard_commands(node_ip, node_port, kill_switch, vpn_ip, new):
             self._run(cmd, check=True)
-        self._guard_spec = spec
+        self._run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={old}"], check=False)
+        self._guard_name, self._guard_spec = new, spec
 
     def _guard_down(self) -> None:
         if not self._guard_touched:
@@ -653,6 +820,7 @@ class WindowsNet:
             self._run(cmd, check=False)
         self._guard_touched = False
         self._guard_spec = None
+        self._guard_name = None
 
     # ---- session
 
@@ -669,7 +837,7 @@ class WindowsNet:
                 raise
 
     def _apply(self, params, node_ip: str, node_port: int, kill_switch: bool) -> None:
-        self._guard_up(node_ip, node_port, kill_switch)
+        self._guard_up(node_ip, node_port, kill_switch, params.vpn_ip)
         if self.tun is None:
             self.tun = self._open_tun()
             if not getattr(self.tun, "created", True):
@@ -677,6 +845,12 @@ class WindowsNet:
                 for _, undo in tunnel_route_commands(self.tun.if_index):
                     self._run(undo, check=False)
         idx = self.tun.if_index
+        # Only this adapter may hold a tunnel address: another one with a 10.77.0.x address
+        # would count as "inside the tunnel" to anything that goes by address.
+        for ip, if_index in self._addresses():
+            if ipaddress.IPv4Address(ip) in TUNNEL_NET and if_index != idx:
+                raise OSError("Another network on this PC uses 10.77.0.x, the tunnel's own addresses. "
+                              "Disconnect it, then connect.")
         # Found before the routes move.
         try:
             via = self._find_route(node_ip, idx)

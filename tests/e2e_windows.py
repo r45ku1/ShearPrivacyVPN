@@ -128,7 +128,11 @@ def guard_rules():
     out = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=all"], capture_output=True, text=True).stdout
     import re
 
-    return len(re.findall(r"(?m)^Rule Name:\s+Shear Privacy VPN( -.*)?\s*$", out))
+    return len(re.findall(r"(?m)^Rule Name:\s+Shear Privacy VPN( 2)?\s*$", out))
+
+
+def ping_ok(host):
+    return subprocess.run(["ping", "-n", "1", "-w", "2000", host], capture_output=True).returncode == 0
 
 
 def adapter_present():
@@ -194,6 +198,13 @@ def main():
             r["adapter_present"] = adapter_present()
             r["web_ok"] = tcp_ok("example.com", 443)
             r["bypass_from_physical_source"] = tcp_ok("1.1.1.1", 443, source=lip)
+            # DoH outside the tunnel is blocked in both modes, plain
+            # web outside it only with the kill switch, and ICMP to the node with it.
+            r["doh_from_physical_blocked"] = not tcp_ok("1.1.1.1", 443, source=lip) and not tcp_ok("8.8.8.8", 443, source=lip)
+            r["web_from_physical_source"] = tcp_ok("example.com", 443, source=lip)
+            node_ip = e._session.sock.getpeername()[0]
+            r["node_answers_ping"] = ping_ok(node_ip)
+            r["guard_rules_expected"] = len(windows_net.guard_commands(node_ip, 44044, ks, e._session.params.vpn_ip))
             try:
                 r["mbit_s"] = speed()
             except Exception as exc:  # noqa: BLE001

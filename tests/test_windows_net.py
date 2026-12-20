@@ -17,6 +17,7 @@ PORT = 44044
 VIA = ("192.0.2.1", 7)          # documentation address, physical interface 7
 TUN_IF = 42
 PARAMS = TunnelParams("10.77.0.2", "10.77.0.1", 1380)
+VPN = PARAMS.vpn_ip
 
 
 def spec(argv, key):
@@ -106,7 +107,7 @@ class FakeRoutes:
         return self.via
 
 
-def make(fail_on=None, created=True, via=VIA, repin_every=60.0, firewall=True):
+def make(fail_on=None, created=True, via=VIA, repin_every=60.0, firewall=True, addresses=None):
     log = Log()
     tuns = []
 
@@ -118,7 +119,8 @@ def make(fail_on=None, created=True, via=VIA, repin_every=60.0, firewall=True):
 
     routes = FakeRoutes(log, via)
     net = wn.WindowsNet(runner=FakeRunner(log, fail_on), open_tun=open_tun, find_route=routes,
-                        repin_every=repin_every, firewall_on=lambda: firewall)
+                        repin_every=repin_every, firewall_on=lambda: firewall,
+                        addresses=lambda: list(addresses or [("192.168.1.20", 7)]))
     return net, log, tuns, routes
 
 
@@ -162,7 +164,7 @@ class Ranges(unittest.TestCase):
 class Guard(unittest.TestCase):
     def test_all_rules_are_outbound_blocks_with_the_prefix(self):
         for ks in (False, True):
-            for c in wn.guard_commands(NODE, PORT, ks):
+            for c in wn.guard_commands(NODE, PORT, ks, VPN):
                 self.assertEqual(c[:5], ["netsh", "advfirewall", "firewall", "add", "rule"])
                 # One shared name, so one netsh call removes the whole guard; each rule says what it is.
                 self.assertEqual(spec(c, "name"), "Shear Privacy VPN")
@@ -172,7 +174,7 @@ class Guard(unittest.TestCase):
                 self.assertIn(spec(c, "description"), wn.ALL_RULES)
 
     def test_dns_blocked_everywhere_but_the_gateway(self):
-        g = wn.guard_commands(NODE, PORT, False)
+        g = wn.guard_commands(NODE, PORT, False, VPN)
         for name, proto in ((wn.RULE_DNS_UDP, "udp"), (wn.RULE_DNS_TCP, "tcp")):
             r = rule(g, name)
             self.assertEqual(spec(r, "protocol"), proto)
@@ -186,17 +188,19 @@ class Guard(unittest.TestCase):
             self.assertTrue(remote.startswith("0.0.0.0-10.77.0.0,10.77.0.2-255.255.255.255,"))
 
     def test_dns_to_the_gateway_only_from_the_tunnel(self):
-        g = wn.guard_commands(NODE, PORT, False)
+        g = wn.guard_commands(NODE, PORT, False, VPN)
         for name in (wn.RULE_DNS_GW_UDP, wn.RULE_DNS_GW_TCP):
             r = rule(g, name)
             self.assertEqual(spec(r, "remoteip"), "10.77.0.1")
             local = spec(r, "localip")
-            self.assertFalse(covers(local, "10.77.0.2"))
-            self.assertFalse(covers(local, "10.77.0.254"))
+            self.assertFalse(covers(local, VPN))
+            # Only this tunnel's own address is the tunnel: another
+            # interface with a 10.77.0.x address is outside it.
+            self.assertTrue(covers(local, "10.77.0.254"))
             self.assertTrue(covers(local, "192.168.1.20"))
 
     def test_ipv6_blocked_but_link_local(self):
-        r = rule(wn.guard_commands(NODE, PORT, False), wn.RULE_IPV6)
+        r = rule(wn.guard_commands(NODE, PORT, False, VPN), wn.RULE_IPV6)
         self.assertIsNotNone(r)
         self.assertEqual(spec(r, "protocol"), "any")
         remote = spec(r, "remoteip")
@@ -207,42 +211,66 @@ class Guard(unittest.TestCase):
         self.assertNotIn(".", remote.replace("::ffff", ""))  # IPv6 only
 
     def test_kill_switch_off_adds_no_strict_rules(self):
-        names = {spec(c, "description") for c in wn.guard_commands(NODE, PORT, False)}
+        names = {spec(c, "description") for c in wn.guard_commands(NODE, PORT, False, VPN)}
         self.assertFalse(names & {wn.RULE_KS_IPV4, wn.RULE_KS_NODE_TCP, wn.RULE_KS_NODE_UDP})
 
     def test_kill_switch_on_is_strict(self):
-        g = wn.guard_commands(NODE, PORT, True)
+        g = wn.guard_commands(NODE, PORT, True, VPN)
         r = rule(g, wn.RULE_KS_IPV4)
         self.assertEqual(spec(r, "protocol"), "any")
         remote, local = spec(r, "remoteip"), spec(r, "localip")
-        for ip in (NODE, "10.77.0.1", "10.77.0.200", "127.0.0.1", "127.255.255.254"):
+        for ip in (NODE, "10.77.0.1", "127.0.0.1", "127.255.255.254"):
             self.assertFalse(covers(remote, ip), ip)
         for ip in ("192.168.1.1", "10.0.0.1", "172.16.0.1", "203.0.113.9", "203.0.113.11", "8.8.8.8",
-                   "255.255.255.255", "224.0.0.251"):
-            self.assertTrue(covers(remote, ip), ip)  # the LAN is not allowed
-        self.assertFalse(covers(local, "10.77.0.2"))
+                   "255.255.255.255", "224.0.0.251", "10.77.0.200"):
+            self.assertTrue(covers(remote, ip), ip)  # the LAN is not allowed, nor the rest of 10.77.0.0/24
+        self.assertFalse(covers(local, VPN))
+        self.assertTrue(covers(local, "10.77.0.3"))
         self.assertTrue(covers(local, "192.168.1.20"))
         tcp = rule(g, wn.RULE_KS_NODE_TCP)
         self.assertEqual((spec(tcp, "protocol"), spec(tcp, "remoteip")), ("tcp", NODE))
         udp = rule(g, wn.RULE_KS_NODE_UDP)
         self.assertEqual((spec(udp, "protocol"), spec(udp, "remoteip")), ("udp", NODE))
         self.assertEqual(spec(udp, "remoteport"), "0-44043,44045-65535")
-        self.assertEqual(len(g), 8)
+        icmp = rule(g, wn.RULE_KS_NODE_ICMP)
+        self.assertEqual((spec(icmp, "protocol"), spec(icmp, "remoteip")), ("icmpv4", NODE))
+        for r in (tcp, udp, icmp):
+            self.assertFalse(covers(spec(r, "localip"), VPN))
+        self.assertEqual(len(g), len(wn.guard_commands(NODE, PORT, False, VPN)) + 4)
 
     def test_bad_node_refused(self):
         for ip in ("10.77.0.9", "127.0.0.1"):
             with self.assertRaises(OSError):
-                wn.guard_commands(ip, PORT, False)
+                wn.guard_commands(ip, PORT, False, VPN)
         with self.assertRaises(OSError):
-            wn.guard_commands(NODE, 0, False)
+            wn.guard_commands(NODE, 0, False, VPN)
 
-    def test_guard_down_is_one_delete_by_the_shared_name(self):
+    def test_guard_down_deletes_both_rule_sets_by_name(self):
         self.assertEqual(wn.guard_down_commands(),
-                         [["netsh", "advfirewall", "firewall", "delete", "rule", "name=Shear Privacy VPN"]])
+                         [["netsh", "advfirewall", "firewall", "delete", "rule", "name=Shear Privacy VPN"],
+                          ["netsh", "advfirewall", "firewall", "delete", "rule", "name=Shear Privacy VPN 2"]])
+
+    def test_doh_mdns_and_llmnr_are_blocked(self):
+        from spv_engine import leaks
+
+        for ks in (False, True):
+            g = wn.guard_commands(NODE, PORT, ks, VPN)
+            for name, proto in ((wn.RULE_DOH_TCP, "tcp"), (wn.RULE_DOH_UDP, "udp")):
+                r = rule(g, name)
+                self.assertEqual((spec(r, "protocol"), spec(r, "remoteport")), (proto, "443"))
+                self.assertEqual(spec(r, "remoteip"), ",".join(leaks.DOH_RESOLVERS_V4))
+                self.assertFalse(covers(spec(r, "localip"), VPN))  # DoH inside the tunnel is fine
+            r = rule(g, wn.RULE_LOCAL_NAMES)
+            self.assertEqual((spec(r, "protocol"), spec(r, "remoteport")), ("udp", "5353,5355"))
+            self.assertIsNone(spec(r, "remoteip"))  # IPv4 and IPv6 (ff02::fb, ff02::1:3) alike
+
+    def test_rules_name_their_tunnel_address(self):
+        with self.assertRaises(OSError):
+            wn.guard_commands(NODE, PORT, False, "192.168.1.5")
 
     def test_no_powershell_anywhere(self):
         # PowerShell's firewall cmdlets took 5 to 20 s per call on a real laptop.
-        everything = (wn.guard_commands(NODE, PORT, True) + wn.guard_down_commands()
+        everything = (wn.guard_commands(NODE, PORT, True, VPN) + wn.guard_down_commands()
                       + wn.revert_commands(TUN_IF, [["route", "delete", "a"]], True))
         self.assertFalse([c for c in everything if c[0].lower().startswith("powershell")])
         self.assertFalse(hasattr(wn, "prepare_guard_command"))
@@ -338,7 +366,7 @@ class Apply(unittest.TestCase):
         start = first(log, lambda x: x == ("tun", "start"))
         dns = first(log, is_cmd("netsh interface ipv4 set dnsservers"))
         route_adds = [i for i, x in enumerate(log.lines) if x[0] == "cmd" and x[1][:2] == ["route", "add"]]
-        self.assertEqual(len(guard), 8)
+        self.assertEqual(len(guard), len(wn.guard_commands(NODE, PORT, True, VPN)))
         self.assertLess(prep, guard[0])
         self.assertLess(guard[-1], opened)
         self.assertLess(max(guard[-1], find), route_adds[0])  # guard and node route found before routes move
@@ -373,7 +401,11 @@ class Apply(unittest.TestCase):
         self.assertTrue(any(x[0] == "cmd" and "address=10.77.0.7" in x[1] for x in tail))
         self.assertIn(("tun", "start"), tail)
         self.assertFalse(any(x[0] == "cmd" and x[1][:2] == ["route", "add"] for x in tail))
-        self.assertFalse(any(x[0] == "cmd" and "rule" in x[1] for x in tail))
+        # The rules name the tunnel address, so they move with it: the new set
+        # under the other name, then the old set goes (no gap; see the swap test).
+        added = [x[1] for x in tail if x[0] == "cmd" and x[1][3:5] == ["add", "rule"]]
+        self.assertTrue(added)
+        self.assertTrue(all(spec(c, "name") == "Shear Privacy VPN 2" for c in added))
         net.revert()
 
     def test_retry_follows_a_new_network(self):
@@ -522,6 +554,29 @@ class Revert(unittest.TestCase):
         net.cleanup_stale()
         self.assertEqual(cmds(log), wn.guard_down_commands())
 
+    def test_a_new_tunnel_address_swaps_rule_sets_without_a_gap(self):
+        net, log, _, _ = make()
+        net.apply(PARAMS, NODE, PORT, True)
+        n0 = len(log.lines)
+        net.apply(TunnelParams("10.77.0.9", "10.77.0.1", 1380), NODE, PORT, True)
+        after = cmds(log)[n0 - len([x for x in log.lines[:n0] if x[0] != "cmd"]):]
+        adds = [i for i, c in enumerate(after) if c[3:5] == ["add", "rule"]]
+        dels = [i for i, c in enumerate(after) if c[3:5] == ["delete", "rule"]]
+        self.assertTrue(adds and dels)
+        self.assertLess(max(adds), min(dels))  # the new set is up before the old one goes
+        self.assertEqual({spec(after[i], "name") for i in adds}, {"Shear Privacy VPN 2"})
+        self.assertEqual([spec(after[i], "name") for i in dels], ["Shear Privacy VPN"])
+
+    def test_refuses_when_another_interface_uses_the_tunnel_net(self):
+        net, log, tuns, _ = make(addresses=[("192.168.1.20", 7), ("10.77.0.5", 9)])
+        with self.assertRaises(OSError) as cm:
+            net.apply(PARAMS, NODE, PORT, False)
+        self.assertIn("10.77.0.", str(cm.exception))
+        self.assertFalse([c for c in cmds(log) if c[:2] == ["route", "add"]])
+        # Its own adapter holding the tunnel address is fine.
+        ok, _, _, _ = make(addresses=[("192.168.1.20", 7), (VPN, TUN_IF)])
+        ok.apply(PARAMS, NODE, PORT, False)
+
 
 class System(unittest.TestCase):
     def test_runner_hides_windows_and_discards_output(self):
@@ -546,6 +601,63 @@ class System(unittest.TestCase):
         self.assertIn("timeout", seen)
         if sys.platform == "win32":
             self.assertEqual(seen["creationflags"], 0x08000000)
+        # Elevated: only the system's own tools, by their full System32 path.
+        self.assertEqual(seen["argv"][0], str(wn.system_dir() / "route.exe"))
+        self.assertEqual(seen["argv"][1:], ["print"])
+
+    def test_runner_refuses_any_other_program(self):
+        with self.assertRaises(OSError):
+            wn.run(["powershell", "-Command", "x"])
+        with self.assertRaises(OSError):
+            wn.run(["C:\\Temp\\netsh.exe", "x"])
+
+    def test_system_dlls_are_loaded_by_full_path(self):
+        src = Path(wn.__file__).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'WinDLL\("(?:iphlpapi|wintrust)', src), [])
+
+    def test_wintun_pins_match_the_fetch_tool(self):
+        import importlib.util
+
+        spec_ = importlib.util.spec_from_file_location("fw", Path(wn.__file__).parent.parent / "tools" / "fetch_wintun.py")
+        fw = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(fw)
+        self.assertEqual(wn.WINTUN_SHA256, fw.DLL_SHA256)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows")
+    def test_a_changed_wintun_dll_is_never_loaded(self):
+        import shutil
+        import tempfile
+
+        try:
+            real = wn.wintun_dll_path()
+        except OSError:
+            self.skipTest("wintun.dll not fetched (tools/fetch_wintun.py)")
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "wintun.dll"
+            shutil.copy2(real, bad)
+            data = bytearray(bad.read_bytes())
+            data[-100] ^= 0xFF
+            bad.write_bytes(bytes(data))
+            loads = []
+            real_windll = wn.ctypes.WinDLL
+            wn.ctypes.WinDLL = lambda path, *a, **k: loads.append(path) or real_windll(path, *a, **k)
+            try:
+                with self.assertRaises(OSError) as cm:
+                    wn.load_wintun(bad)
+            finally:
+                wn.ctypes.WinDLL = real_windll
+            self.assertIn("not the Wintun build", str(cm.exception))
+            self.assertNotIn(str(bad), [str(x) for x in loads])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows")
+    def test_the_real_wintun_dll_passes_hash_and_signature(self):
+        try:
+            path = wn.wintun_dll_path()
+        except OSError:
+            self.skipTest("wintun.dll not fetched (tools/fetch_wintun.py)")
+        self.assertTrue(wn.authenticode_valid(path))
+        api = wn.load_wintun(path)
+        self.assertEqual(set(api), set(wn.WINTUN_API))
 
     def test_only_the_wintun_h_api_is_used(self):
         allowed = set(wn.WINTUN_API) | {"WintunDeleteDriver"}
