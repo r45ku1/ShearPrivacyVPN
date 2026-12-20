@@ -1,11 +1,13 @@
-"""spv-engine: run the tunnel engine with its loopback control API.
+"""spv-engine: the tunnel engine with its loopback control API.
 
-The app starts the engine with the rights a tunnel needs (pkexec on Linux, the UAC
-prompt on Windows) and hands it the pairing code on standard input, so the code is
-never on a command line and the engine writes nothing.
+The app makes the pairing code, keeps it in its own settings folder, and starts the
+engine with the rights a tunnel needs (the UAC prompt on Windows, pkexec on Linux):
 
-  spv-engine [--port 47830]                 pairing code read from stdin (one line)
-  spv-engine connect|disconnect|status      one-shot, for a terminal (no API)
+  spv-engine serve --pairing-file PATH [--port 47830]
+  spv-engine connect [--kill-switch]          one-shot from a terminal (no API); Ctrl-C ends it
+
+The engine writes nothing and logs nothing. "serve" runs until POST /v1/quit or a
+signal, and always puts the network back before it leaves.
 """
 
 from __future__ import annotations
@@ -15,9 +17,9 @@ import json
 import signal
 import sys
 import threading
-import time
+from pathlib import Path
 
-from .control import DEFAULT_PORT, ControlServer
+from .control import DEFAULT_PORT, ControlServer, normalise_code
 from .core import Engine
 
 
@@ -37,34 +39,36 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="spv-engine")
     ap.add_argument("command", nargs="?", choices=["serve", "connect"], default="serve")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--pairing-file")
     ap.add_argument("--kill-switch", action="store_true")
     a = ap.parse_args(argv)
-    engine = Engine(_net())
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     if a.command == "connect":
-        print(json.dumps(engine.connect("FI", kill_switch=a.kill_switch)))
-        while not stop.is_set():
-            st = engine.snapshot()
-            if st["state"] in ("error", "off"):
-                print(json.dumps(st))
-                return 1
-            stop.wait(1.0)
-        engine.disconnect()
-        print(json.dumps(engine.snapshot()))
+        engine = Engine(_net())
+        print(json.dumps(engine.connect("FI", kill_switch=a.kill_switch)), flush=True)
+        try:
+            while not stop.is_set():
+                if engine.snapshot()["state"] in ("error", "off"):
+                    break
+                stop.wait(1.0)
+        finally:
+            engine.disconnect()
+        print(json.dumps(engine.snapshot()), flush=True)
         return 0
-    code = sys.stdin.readline().strip()
-    server = ControlServer(engine, code, a.port)
+    if not a.pairing_file:
+        ap.error("serve needs --pairing-file")
+    code = normalise_code(Path(a.pairing_file).read_text(encoding="utf-8"))
+    engine = Engine(_net())
+    server = ControlServer(engine, code, a.port, on_quit=stop.set)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(json.dumps({"ready": True, "port": a.port}), flush=True)
-    # The app closing our stdin means it went away: put the network back and leave.
-    threading.Thread(target=lambda: (sys.stdin.read(), stop.set()), daemon=True).start()
-    while not stop.is_set():
-        stop.wait(0.5)
-    engine.disconnect()
-    server.shutdown()
-    time.sleep(0.1)
+    try:
+        while not stop.is_set():
+            stop.wait(0.5)
+    finally:
+        engine.disconnect()
+        server.shutdown()
     return 0
 
 

@@ -4,6 +4,7 @@
   GET  /v1/status       the status (pairing code needed)
   POST /v1/connect      {"country":"FI","killSwitch":false}
   POST /v1/disconnect   {}
+  POST /v1/quit         {}   disconnect, put the network back, and stop the engine
 
 Every call but hello needs  Authorization: Bearer <pairing code>.  The code is made
 by the app on this device and shown to the user, who pastes it into the vortice.
@@ -44,8 +45,9 @@ def normalise_code(code: str) -> str:
 class ControlServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, engine, pairing_code: str, port: int = DEFAULT_PORT):
+    def __init__(self, engine, pairing_code: str, port: int = DEFAULT_PORT, on_quit=None):
         self.engine = engine
+        self.on_quit = on_quit
         self.code = normalise_code(pairing_code)
         if len(self.code) != 24:
             raise ValueError("pairing code must be 24 characters")
@@ -118,4 +120,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, eng.connect(country, kill_switch=body.get("killSwitch") is True))
         if self.path == "/v1/disconnect":
             return self._reply(200, eng.disconnect())
+        if self.path == "/v1/quit":
+            st = eng.disconnect()
+            self._reply(200, st)
+            if self.server.on_quit is not None:
+                self.server.on_quit()
+            return
         self._reply(404, {"error": "path"})
