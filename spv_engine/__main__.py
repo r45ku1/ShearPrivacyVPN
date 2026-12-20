@@ -60,7 +60,12 @@ def main(argv=None) -> int:
     if not a.pairing_file:
         ap.error("serve needs --pairing-file")
     code = normalise_code(Path(a.pairing_file).read_text(encoding="utf-8"))
-    engine = Engine(_net())
+    net = _net()
+    # A run that crashed can leave its guard behind (Windows firewall rules outlive it):
+    # clear it before the app shows "Disconnected".
+    if hasattr(net, "cleanup_stale"):
+        net.cleanup_stale()
+    engine = Engine(net)
     server = ControlServer(engine, code, a.port, on_quit=stop.set)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:

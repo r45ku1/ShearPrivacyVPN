@@ -124,8 +124,14 @@ class Engine:
                     continue
                 first = False
                 try:
-                    self.net.apply(sess.params, ip, node.port, kill_switch)
-                    guarded = True
+                    try:
+                        # Marked first: a setup that fails half way is put back below.
+                        guarded = True
+                        self.net.apply(sess.params, ip, node.port, kill_switch)
+                    except Exception:  # noqa: BLE001 - any platform failure ends the run cleanly
+                        self.status = Status(state="error", country=node.country, label=node.label,
+                                             kill_switch=kill_switch, error=SETUP_FAILED)
+                        return
                     self.status.state = "on"
                     self.status.since = time.monotonic()
                     self.status.error = None
@@ -242,6 +248,9 @@ def _resolve4(host: str) -> str:
     if not infos:
         raise OSError("The Finland node's name did not resolve.")
     return infos[0][4][0]
+
+
+SETUP_FAILED = "This device's network could not be set up for the tunnel. Nothing was left changed."
 
 
 def _plain(exc: BaseException) -> str:
