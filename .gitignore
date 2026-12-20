@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+dist/
+.dart_tool/
+app/build/
+*.key

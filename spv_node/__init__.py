@@ -1,0 +1,1 @@
+"""Shear Privacy VPN node."""

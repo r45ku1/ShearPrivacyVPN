@@ -1,0 +1,54 @@
+#!/bin/sh
+# Shear Privacy VPN node network: the tunnel interface and the exit NAT.
+# Run by shear-privacy-vpn-node.service as ExecStartPre (up) and ExecStopPost (down).
+# Every change is runtime only and is taken back by "down": nothing is made permanent,
+# and nothing that was there before is changed.
+set -eu
+ACTION="${1:?up|down}"
+TUN="${SPV_TUN:-spv0}"
+NET="${SPV_NET:-10.77.0.0/24}"
+GW="${SPV_GW:-10.77.0.1/24}"
+MTU="${SPV_MTU:-1380}"
+PORT="${SPV_PORT:?SPV_PORT}"
+RUN=/run/shear-privacy-vpn
+fw() { firewall-cmd -q "$@"; }
+have_fw() { command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd -q --state 2>/dev/null; }
+case "$ACTION" in
+up)
+  mkdir -p "$RUN"; chmod 700 "$RUN"
+  sysctl -n net.ipv4.ip_forward > "$RUN/ip_forward"
+  ip link show "$TUN" >/dev/null 2>&1 && ip link del "$TUN"
+  ip tuntap add dev "$TUN" mode tun
+  ip addr add "$GW" dev "$TUN"
+  ip link set "$TUN" mtu "$MTU" up
+  sysctl -q -w net.ipv4.ip_forward=1
+  if have_fw; then
+    fw --zone=trusted --add-interface="$TUN"
+    fw --zone=public --add-port="$PORT/udp"
+    fw --zone=public --add-rich-rule="rule family=ipv4 source address=$NET masquerade"
+    echo firewalld > "$RUN/backend"
+  else
+    nft -f - <<NFT
+table ip shear_privacy_vpn {
+  chain input { type filter hook input priority -10; iifname "$TUN" udp dport 53 accept; iifname "$TUN" tcp dport 53 accept; udp dport $PORT accept; }
+  chain forward { type filter hook forward priority -10; iifname "$TUN" accept; oifname "$TUN" ct state established,related accept; }
+  chain post { type nat hook postrouting priority 100; ip saddr $NET oifname != "$TUN" masquerade; }
+}
+NFT
+    echo nft > "$RUN/backend"
+  fi
+  ;;
+down)
+  if [ "$(cat "$RUN/backend" 2>/dev/null)" = firewalld ]; then
+    fw --zone=public --remove-rich-rule="rule family=ipv4 source address=$NET masquerade" || true
+    fw --zone=public --remove-port="$PORT/udp" || true
+    fw --zone=trusted --remove-interface="$TUN" || true
+  else
+    nft delete table ip shear_privacy_vpn 2>/dev/null || true
+  fi
+  ip link del "$TUN" 2>/dev/null || true
+  [ -f "$RUN/ip_forward" ] && sysctl -q -w net.ipv4.ip_forward="$(cat "$RUN/ip_forward")"
+  rm -rf "$RUN"
+  ;;
+*) echo "usage: $0 up|down" >&2; exit 2 ;;
+esac
