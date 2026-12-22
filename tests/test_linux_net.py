@@ -67,6 +67,20 @@ class Guard(unittest.TestCase):
                 self.assertTrue(lines[2].startswith(f"table inet {ln.TABLE} {{"))
             self.assertIn("    drop", loads[1].splitlines())
 
+    def test_a_failed_dns_put_back_still_takes_down_the_device_and_the_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Rec()
+            net, _ = make(tmp, rec)
+            net.apply(PARAMS, NODE, PORT, True)
+            def broken():
+                raise OSError("read-only file system")
+            net._dns_down = broken
+            with self.assertRaises(OSError):
+                net.revert()  # the failure is still said
+            self.assertIn(["ip", "link", "del", net.tun_name], [a for a, _ in rec.calls])
+            self.assertEqual(rec.deletes(), [["nft", "delete", "table", "inet", ln.TABLE]])
+            self.assertIsNone(net.tun)
+
     def test_cleanup_stale_takes_back_what_a_crash_left(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = Rec()

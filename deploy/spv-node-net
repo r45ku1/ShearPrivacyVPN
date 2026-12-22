@@ -6,29 +6,72 @@
 #
 # From the tunnel, the host answers DNS on the gateway address and nothing else: the
 # guard table drops every other packet that comes in on the tunnel, and any packet
-# from a tunnel address that comes in on another interface (forged). Clients reach
-# the internet through the exit NAT, never the host itself.
+# from a tunnel address that comes in on another interface (forged). Nothing from another
+# interface reaches the gateway's resolver or opens a connection into the tunnel, and no
+# program on the host sends into the tunnel but the resolver's answers. Clients reach the
+# internet through the exit NAT, never the host itself nor a private or link-local network.
 set -eu
 ACTION="${1:?up|down}"
+RUN="${SPV_RUN:-/run/shear-privacy-vpn}"
+# The record of what "up" changed, and what "down" removes: an absolute plain path only.
+case "$RUN" in /?*) ;; *) echo "spv-node-net: bad SPV_RUN" >&2; exit 2 ;; esac
+case "$RUN" in *[!A-Za-z0-9/_.-]*|*..*) echo "spv-node-net: bad SPV_RUN" >&2; exit 2 ;; esac
 TUN="${SPV_TUN:-spv0}"
 NET="${SPV_NET:-10.77.0.0/24}"
-GW="${SPV_GW:-10.77.0.1/24}"
-GWIP="${GW%/*}"
+PORT="${SPV_PORT:-}"
+GWIP=""
+if [ "$ACTION" = down ] && [ -f "$RUN/used" ]; then
+  # "down" takes back the names "up" used, whatever node.env says by now (even names that
+  # would be refused): read before anything of node.env is checked.
+  { read -r TUN; read -r NET; read -r GWIP; read -r PORT; } < "$RUN/used"
+fi
 MTU="${SPV_MTU:-1380}"
-PORT="${SPV_PORT:?SPV_PORT}"
-RUN=/run/shear-privacy-vpn
+NODE_USER="${SPV_USER:-spv-node}"
+# Never reached from the tunnel, whatever the node lets through (a second wall).
+PRIVATE="{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }"
 fw() { firewall-cmd -q "$@"; }
 have_fw() { command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd -q --state 2>/dev/null; }
+# The names: 0 when they can be used, else 1 with what is wrong said.
+names_ok() {
+  case "$TUN" in ''|*[!A-Za-z0-9_-]*) echo "spv-node-net: bad SPV_TUN" >&2; return 1 ;; esac
+  case "$PORT" in ''|*[!0-9]*) echo "spv-node-net: bad SPV_PORT" >&2; return 1 ;; esac
+  case "$NET" in ''|*[!0-9./]*) echo "spv-node-net: bad SPV_NET" >&2; return 1 ;; esac
+  case "$NET" in *.*.*.*/[0-9]*) ;; *) echo "spv-node-net: bad SPV_NET" >&2; return 1 ;; esac
+  return 0
+}
 case "$ACTION" in
 up)
+  names_ok || exit 2
+  # The gateway is the subnet's first address, as the node takes it (never set apart from it).
+  NET_BASE="${NET%/*}"
+  PREFIX="${NET#*/}"
+  GWIP="${NET_BASE%.*}.$(( ${NET_BASE##*.} + 1 ))"
+  GW="$GWIP/$PREFIX"
+  id -u "$NODE_USER" >/dev/null
   mkdir -p "$RUN"; chmod 700 "$RUN"
-  sysctl -n net.ipv4.ip_forward > "$RUN/ip_forward"
+  # What to take back is written before anything is changed, so a failure part way is
+  # undone: the backend, and the names "up" used, which "down" takes back whatever
+  # node.env says by then.
+  printf '%s\n' "$TUN" "$NET" "$GWIP" "$PORT" > "$RUN/used"
+  FW=no
+  if have_fw; then FW=yes; fi
+  if [ "$FW" = yes ]; then echo firewalld > "$RUN/backend"; else echo nft > "$RUN/backend"; fi
+  # Forwarding as it was before any run: a record a "down" never took back is kept, never
+  # replaced by the 1 that run left.
+  [ -f "$RUN/ip_forward" ] || sysctl -n net.ipv4.ip_forward > "$RUN/ip_forward"
+  # Forwarding was off: it is turned on for the tunnel only, never between other interfaces.
+  if [ "$(cat "$RUN/ip_forward")" = 0 ]; then
+    OTHERS="iifname != \"$TUN\" oifname != \"$TUN\" drop"
+  else
+    OTHERS=""
+  fi
   ip link show "$TUN" >/dev/null 2>&1 && ip link del "$TUN"
-  ip tuntap add dev "$TUN" mode tun
+  # The node's own user may attach to it: the node needs no capability for the TUN.
+  ip tuntap add dev "$TUN" mode tun user "$NODE_USER"
   ip addr add "$GW" dev "$TUN"
   ip link set "$TUN" mtu "$MTU" up
   sysctl -q -w net.ipv4.ip_forward=1
-  if have_fw; then
+  if [ "$FW" = yes ]; then
     # The default zone forwards within itself; the tunnel joins it, with DNS from the
     # tunnel subnet only, and the guard table below in front of everything.
     fw --zone=public --add-interface="$TUN"
@@ -43,13 +86,23 @@ table inet shear_privacy_vpn_guard {
     iifname "$TUN" ip daddr $GWIP tcp dport 53 accept
     iifname "$TUN" drop
     iifname != "$TUN" ip saddr $NET drop
+    iifname != "$TUN" ip daddr $GWIP drop
   }
   chain forward { type filter hook forward priority -10; policy accept;
     iifname != "$TUN" ip saddr $NET drop
+    iifname "$TUN" ip daddr $PRIVATE drop
+    oifname "$TUN" ct state established,related accept
+    oifname "$TUN" drop
+    $OTHERS
+  }
+  chain output { type filter hook output priority -10; policy accept;
+    oifname "$TUN" ip saddr $GWIP udp sport 53 accept
+    oifname "$TUN" ip saddr $GWIP tcp sport 53 accept
+    oifname "$TUN" ip saddr $GWIP icmp type { destination-unreachable, time-exceeded } accept
+    oifname "$TUN" drop
   }
 }
 NFT
-    echo firewalld > "$RUN/backend"
   else
     nft -f - <<NFT
 table ip shear_privacy_vpn {
@@ -58,28 +111,47 @@ table ip shear_privacy_vpn {
     iifname "$TUN" ip daddr $GWIP tcp dport 53 accept
     iifname "$TUN" drop
     iifname != "$TUN" ip saddr $NET drop
+    iifname != "$TUN" ip daddr $GWIP drop
     udp dport $PORT accept
   }
-  chain forward { type filter hook forward priority -10; iifname != "$TUN" ip saddr $NET drop; iifname "$TUN" accept; oifname "$TUN" ct state established,related accept; }
+  chain forward { type filter hook forward priority -10;
+    iifname != "$TUN" ip saddr $NET drop
+    iifname "$TUN" ip daddr $PRIVATE drop
+    iifname "$TUN" accept
+    oifname "$TUN" ct state established,related accept
+    oifname "$TUN" drop
+    $OTHERS
+  }
+  chain output { type filter hook output priority -10;
+    oifname "$TUN" ip saddr $GWIP udp sport 53 accept
+    oifname "$TUN" ip saddr $GWIP tcp sport 53 accept
+    oifname "$TUN" ip saddr $GWIP icmp type { destination-unreachable, time-exceeded } accept
+    oifname "$TUN" drop
+  }
   chain post { type nat hook postrouting priority 100; ip saddr $NET oifname != "$TUN" masquerade; }
 }
 NFT
-    echo nft > "$RUN/backend"
   fi
   ;;
 down)
-  if [ "$(cat "$RUN/backend" 2>/dev/null)" = firewalld ]; then
-    nft delete table inet shear_privacy_vpn_guard 2>/dev/null || true
+  # Every piece is taken back whatever state "up" stopped in, with the names it used (read
+  # from "$RUN/used" above). With names that cannot be used, what needs no name is still
+  # taken back: the tables, and forwarding as it was.
+  NAMES=yes
+  names_ok || NAMES=no
+  FW=no
+  if [ "$NAMES" = yes ] && [ -n "$GWIP" ] && [ "$(cat "$RUN/backend" 2>/dev/null)" = firewalld ] && have_fw; then FW=yes; fi
+  nft delete table inet shear_privacy_vpn_guard 2>/dev/null || true
+  nft delete table ip shear_privacy_vpn 2>/dev/null || true
+  if [ "$FW" = yes ]; then
     fw --zone=public --remove-rich-rule="rule family=ipv4 source address=$NET destination address=$GWIP port port=53 protocol=tcp accept" || true
     fw --zone=public --remove-rich-rule="rule family=ipv4 source address=$NET destination address=$GWIP port port=53 protocol=udp accept" || true
     fw --zone=public --remove-rich-rule="rule family=ipv4 source address=$NET masquerade" || true
     fw --zone=public --remove-port="$PORT/udp" || true
     fw --zone=public --remove-interface="$TUN" || true
-  else
-    nft delete table ip shear_privacy_vpn 2>/dev/null || true
   fi
-  ip link del "$TUN" 2>/dev/null || true
-  [ -f "$RUN/ip_forward" ] && sysctl -q -w net.ipv4.ip_forward="$(cat "$RUN/ip_forward")"
+  if [ "$NAMES" = yes ]; then ip link del "$TUN" 2>/dev/null || true; fi
+  if [ -f "$RUN/ip_forward" ]; then sysctl -q -w net.ipv4.ip_forward="$(cat "$RUN/ip_forward")" || true; fi
   rm -rf "$RUN"
   ;;
 *) echo "usage: $0 up|down" >&2; exit 2 ;;

@@ -15,6 +15,7 @@ Every frame starts with MAGIC (4 bytes) and a type byte.
   CLIENT_HELLO  client_pub[32] commit[256] u32 hybrid_len hybrid[...] sig[64]
   COOKIE        cookie[16]                      node -> client, the answer to a bare hello
   HELLO_COOKIE  cookie[16] client_hello[...]    client -> node, the same hello with its cookie
+  BUSY          cookie[16] wait_ms[u16 be]       node -> client: the hello was refused for now
   SERVER_HELLO  commit[256] session_id[8] nonce[12] sealed[...]
   DATA / PING / PONG / BYE
                 session_id[8] counter[u64 be] nonce[12] sealed[...]
@@ -26,6 +27,9 @@ last minute. A forged source address therefore costs the node one MAC and nothin
 
 DATA carries one IP packet. PING is sent by the client and answered by PONG, both
 with an empty sealed body. BYE ends the session; its sealed body is empty.
+
+BILL_INFO (node -> client), CREDIT_USE and RECEIPT (client -> node) and CREDIT
+(node -> client) carry billing, as canonical JSON (spv.billing, docs/BILLING.md).
 """
 
 from __future__ import annotations
@@ -53,9 +57,16 @@ class MsgType(IntEnum):
     BYE = 0x06
     COOKIE = 0x07
     HELLO_COOKIE = 0x08
+    # Billing (docs/BILLING.md), sealed like DATA.
+    BILL_INFO = 0x09
+    CREDIT_USE = 0x0A
+    RECEIPT = 0x0B
+    CREDIT = 0x0C
+    BUSY = 0x0D
 
 
-SESSION_TYPES = (MsgType.DATA, MsgType.PING, MsgType.PONG, MsgType.BYE)
+SESSION_TYPES = (MsgType.DATA, MsgType.PING, MsgType.PONG, MsgType.BYE,
+                 MsgType.BILL_INFO, MsgType.CREDIT_USE, MsgType.RECEIPT, MsgType.CREDIT)
 
 
 class WireError(ValueError):
@@ -98,6 +109,20 @@ def parse_cookie(data: bytes) -> bytes:
     if peek_type(data) != MsgType.COOKIE or len(data) != HEADER_LEN + COOKIE_LEN:
         raise WireError("bad COOKIE")
     return data[HEADER_LEN:]
+
+
+def pack_busy(cookie: bytes, wait_ms: int) -> bytes:
+    """The node's answer to a good hello it cannot take now (its limiter, or full). It echoes
+    the cookie, which only the path between the two sees, so nobody else can say it."""
+    if len(cookie) != COOKIE_LEN or not 0 < wait_ms <= 0xFFFF:
+        raise WireError("bad BUSY")
+    return MAGIC + bytes([MsgType.BUSY]) + cookie + struct.pack("!H", wait_ms)
+
+
+def parse_busy(data: bytes) -> tuple[bytes, int]:
+    if peek_type(data) != MsgType.BUSY or len(data) != HEADER_LEN + COOKIE_LEN + 2:
+        raise WireError("bad BUSY")
+    return data[HEADER_LEN : HEADER_LEN + COOKIE_LEN], struct.unpack("!H", data[HEADER_LEN + COOKIE_LEN :])[0]
 
 
 def pack_hello_cookie(cookie: bytes, client_hello: bytes) -> bytes:

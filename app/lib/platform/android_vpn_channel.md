@@ -8,7 +8,7 @@ the engine's loopback API (docs/PROTOCOL.md).
 |---|---|---|
 | `prepare` | none | `bool`: true when the VPN is allowed. The first time, Android shows its consent dialog and the answer comes when the user closes it. On Android 13+ it also asks once to show notifications (the answer does not wait for that). |
 | `startControl` | `{"code": String}` | `bool`: starts the loopback control API on `127.0.0.1:47830` with this pairing code. Idempotent: if it already runs, the new code replaces the old one at once. False when the code is not 24 characters of `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (dashes, spaces and case are ignored) or the port is taken. The GUI makes the code, stores it, and shows it to the user; Android keeps nothing. |
-| `connect` | `{"killSwitch": bool}` | status. Finland. Returns at once with `connecting`; poll `status`. If consent was never given: state `error`, error `Open Shear Privacy VPN and allow the VPN once.` |
+| `connect` | `{"killSwitch": bool}` | status. ShearVPN. Returns at once with `connecting`; poll `status`. If consent was never given: state `error`, error `Open Shear Privacy VPN and allow the VPN once.` |
 | `disconnect` | none | status, after the tunnel is down (waits up to 10 s). The node is told BYE twice. |
 | `status` | none | status |
 | `killSwitchNote` | none | `String?`: null when Android's own "Block connections without VPN" is known to be on; otherwise the text to show beside the kill switch. |
@@ -18,7 +18,7 @@ Status is docs/PROTOCOL.md's status JSON as a map, the same keys in the same ord
 ```
 state         "off" | "connecting" | "on" | "lost" | "error"
 country       "FI"
-label         "Finland"
+label         "ShearVPN"
 killSwitch    bool
 connectedFor  int (seconds, 0 unless on)
 error         String or null

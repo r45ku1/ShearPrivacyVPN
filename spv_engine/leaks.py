@@ -1,7 +1,7 @@
 """Leak paths the guards close on every platform, besides plain DNS and IPv6.
 
 DNS over HTTPS to the well-known public resolvers, outside the tunnel (inside it, DoH
-is only another web request that leaves from Finland), and the local name protocols
+is only another web request that leaves from ShearVPN), and the local name protocols
 that announce or ask names on the user's own network: mDNS (5353) and LLMNR (5355).
 """
 

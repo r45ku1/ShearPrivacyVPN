@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Shear Privacy VPN
+Comment=A private tunnel through ShearVPN. No account, no logs.
+Exec=@EXEC@
+Icon=shear-privacy-vpn
+Terminal=false
+Categories=Network;Security;
+StartupWMClass=shear_privacy_vpn

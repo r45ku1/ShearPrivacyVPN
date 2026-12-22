@@ -1,0 +1,23 @@
+{
+ "code": "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ",
+ "key": "42aac218aef56fd22f7d08b3366fd6ec861faf0d913186bc8d7b4a2ce171df5e",
+ "method": "POST",
+ "path": "/v1/connect",
+ "t": 1767225600,
+ "n": "00112233445566778899aabbccddeeff",
+ "body": "{\"country\":\"FI\",\"killSwitch\":false}",
+ "auth": "1767225600.00112233445566778899aabbccddeeff.08d4e4c6ed4266eab3aaadf4b9332131a567825c7e75b1821fe058d008283e61",
+ "status": 200,
+ "answer": "{\"state\":\"connecting\"}",
+ "proof": "33b20f2de3090ed5d4a966b66a6dc76ea340e1744f90174443dfa859b0fba047",
+ "credit": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+ "sealedCredit": "a3666cc5d485735f90cc8745cbb093792bbcaa7e43827a527355ef8c69d6a748",
+ "rho": "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293",
+ "sealedRho": "ebc951df0e86df732177fccd65cf4445a0b449aaa0ae28b502727bed8d9f97e988e33cf096283c44928beec5a342f1c3",
+ "r": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+ "sealedR": "18d8359b5c710a75747fa33c02b4c4b8202866cb0f653444fc747776d1fd76a9",
+ "getPath": "/v1/status",
+ "getAuth": "1767225600.00112233445566778899aabbccddeeff.d534921d34e939871363df32ff5882faa28005922f124df989e9e97888630844",
+ "newCode": "BCDEFGHJKLMNPQRSTUVWXYZ2",
+ "sealedCode": "4a45a696ac1f77815ef0413cb6eb833d74c398f0076e0217"
+}

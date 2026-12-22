@@ -18,10 +18,11 @@ import io.flutter.plugin.common.MethodChannel
  *
  *   prepare                    -> Boolean   VPN consent (Android's dialog the first time)
  *   startControl {code}        -> Boolean   loopback control API on 127.0.0.1:47830
- *   connect {killSwitch}       -> status    Finland
+ *   connect {killSwitch}       -> status    ShearVPN
  *   disconnect                 -> status
  *   status                     -> status
  *   killSwitchNote             -> String?   null when Android's own kill switch is on
+ *   controlListening           -> Boolean   whether the loopback control API listens now
  *
  * status is docs/PROTOCOL.md's status JSON as a map. See app/lib/platform/android_vpn_channel.md.
  */
@@ -53,6 +54,7 @@ class MainActivity : FlutterActivity() {
             }
             "disconnect" -> background(result) { engine.disconnect() }
             "status" -> result.success(engine.snapshot())
+            "controlListening" -> result.success(Vpn.controlListening)
             "killSwitchNote" -> result.success(engine.killSwitchNote())
             else -> result.notImplemented()
         }

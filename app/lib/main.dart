@@ -1,4 +1,4 @@
-// Shear Privacy VPN: the Restore Privacy app's screen, one country (Finland), nothing kept.
+// Shear Privacy VPN: the Restore Privacy app's screen, one exit (ShearVPN), nothing kept.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -57,6 +57,7 @@ class _TunnelHomeState extends State<TunnelHome> {
   AppStore? _store;
   String? _code;
   bool _busy = false;
+  bool _renewing = false;
   bool _ready = false;
   String? _startError;
   Timer? _poll;
@@ -77,6 +78,7 @@ class _TunnelHomeState extends State<TunnelHome> {
   }
 
   void _append(String line) {
+    if (!mounted) return; // a call that ends after the screen closed says nothing
     final t = TimeOfDay.now();
     setState(() {
       _log.add('${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}  $line');
@@ -93,9 +95,13 @@ class _TunnelHomeState extends State<TunnelHome> {
       _settings = await store.loadSettings();
       widget.onAppearance(_settings.dark);
       _code = await store.pairingCode();
-      await widget.backend.start(_code!, store.pairingFile.path);
+      await widget.backend.start(_code!, store.pairingFile.path, previous: await store.previousCodes());
+      await store.forgetPreviousCode(); // the engine proved the file's code
       _ready = true;
       _append('Ready. $kPrivacyMessage');
+      final b = widget.backend;
+      if (b is AndroidBackend && b.linkNote != null) _append(b.linkNote!);
+      if (b is DesktopBackend && b.startNote != null) _append(b.startNote!);
       await _refresh();
       _poll = Timer.periodic(const Duration(seconds: 1), (_) => unawaited(_refresh()));
     } catch (e) {
@@ -115,6 +121,16 @@ class _TunnelHomeState extends State<TunnelHome> {
     final line = logLineFor(_status, next);
     setState(() => _status = next);
     if (line != null) _append(line);
+    final b = widget.backend;
+    if (b is AndroidBackend && b.linkNote != null) {
+      // The wallet link's port was taken at start: say so once it listens after all.
+      try {
+        if (await b.linkListening()) {
+          b.linkNote = null;
+          _append(kLinkListening);
+        }
+      } catch (_) {}
+    }
   }
 
   Future<void> _onToggle() async {
@@ -156,11 +172,43 @@ class _TunnelHomeState extends State<TunnelHome> {
           await store.saveSettings(s);
         },
         onRenewCode: () async {
-          final c = await store.pairingCode(renew: true);
-          setState(() => _code = c);
-          await widget.backend.quit();
-          await widget.backend.start(c, store.pairingFile.path);
-          return c;
+          final old = _code ?? '';
+          // One new code at a time, and only once the start has proved the file's code (it
+          // forgets the codes kept beside the file as it does).
+          if (_renewing || old.isEmpty || !_ready) return old;
+          _renewing = true;
+          try {
+            if (await store.previousFile.exists()) {
+              _append(kRenewRestartFirst); // a code from the renew before is still unproved
+              return old;
+            }
+            final c = newPairingCode();
+            // Kept first: the engine takes a new code only when the app's file holds it. The old
+            // one is kept too until the engine proves which it holds.
+            await store.beginRenew(old, c);
+            bool took;
+            try {
+              took = await widget.backend.renew(c); // the tunnel stays as it is
+            } catch (_) {
+              took = false;
+            }
+            if (!took) {
+              // The engine kept the old code (or could not be told: the next start tries the new
+              // one too): the old one still works, and nothing is restarted.
+              await store.putBack(old, c);
+              _append(kRenewNotTaken);
+              return old;
+            }
+            await store.forgetPreviousCode();
+            if (mounted) setState(() => _code = c);
+            _append(kRenewed);
+            return c;
+          } catch (_) {
+            _append(kRenewNotTaken);
+            return _code ?? old;
+          } finally {
+            _renewing = false;
+          }
         },
       ),
     );
@@ -244,6 +292,24 @@ class _TunnelHomeState extends State<TunnelHome> {
                         ]),
                       ),
                     ],
+                    if (s.bill != null) ...[
+                      SizedBox(height: tight ? 6 : 10),
+                      _panel(
+                        context,
+                        Column(key: const Key('billing_card'), crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                          Text('Pay per use', style: TextStyle(color: mutedOf(context), fontSize: 11)),
+                          const SizedBox(height: 4),
+                          Text(billRate(s.bill!),
+                              key: const Key('billing_rate'),
+                              style: TextStyle(color: textOf(context), fontWeight: FontWeight.w700, fontSize: 13)),
+                          Text(billLeft(s.bill!), key: const Key('billing_left'), style: TextStyle(color: textOf(context), fontSize: 12)),
+                          if (billNote(s.bill!) != null) ...[
+                            const SizedBox(height: 4),
+                            Text(billNote(s.bill!)!, key: const Key('billing_note'), style: TextStyle(color: mutedOf(context), fontSize: 11)),
+                          ],
+                        ]),
+                      ),
+                    ],
                     SizedBox(height: tight ? 6 : 12),
                     Container(
                       height: tight ? 96 : 140,
@@ -257,7 +323,7 @@ class _TunnelHomeState extends State<TunnelHome> {
                       ),
                     ),
                     SizedBox(height: tight ? 8 : 14),
-                    Text('Country', style: TextStyle(color: mutedOf(context), fontSize: 11, fontWeight: FontWeight.w600)),
+                    Text('Exit', style: TextStyle(color: mutedOf(context), fontSize: 11, fontWeight: FontWeight.w600)),
                     const SizedBox(height: 4),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -267,7 +333,7 @@ class _TunnelHomeState extends State<TunnelHome> {
                           key: const Key('country_select'),
                           isExpanded: true,
                           value: 'FI',
-                          items: const [DropdownMenuItem(value: 'FI', child: Text('🇫🇮  Finland', style: TextStyle(fontSize: 15)))],
+                          items: const [DropdownMenuItem(value: 'FI', child: Text(kExitLabel, style: TextStyle(fontSize: 15)))],
                           onChanged: (_) {},
                         ),
                       ),

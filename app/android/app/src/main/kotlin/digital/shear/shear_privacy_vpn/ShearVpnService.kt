@@ -23,7 +23,7 @@ import java.io.IOException
 import java.net.DatagramSocket
 
 /**
- * The tunnel. Full IPv4 (0.0.0.0/0) to the Finland node; IPv6 (::/0) is routed into the
+ * The tunnel. Full IPv4 (0.0.0.0/0) to the ShearVPN node; IPv6 (::/0) is routed into the
  * tunnel too and dropped there, so it cannot leave beside it; DNS goes to the node's
  * gateway only. No app is excluded. The socket to the node is protect()ed.
  *

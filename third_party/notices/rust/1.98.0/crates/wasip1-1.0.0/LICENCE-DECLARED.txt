@@ -1,0 +1,1 @@
+wasip1-1.0.0 declares, in its Cargo.toml: license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"

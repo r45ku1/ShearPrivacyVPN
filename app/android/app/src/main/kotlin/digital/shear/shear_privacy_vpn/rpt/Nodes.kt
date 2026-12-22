@@ -4,7 +4,7 @@ import java.math.BigInteger
 import java.util.Locale
 
 /**
- * The node catalog: one country, Finland. Copied from spv/nodes.json (a unit test
+ * The node catalog: one exit, shown as ShearVPN. Copied from spv/nodes.json (a unit test
  * checks the two stay the same). Each node is pinned by its ElGamal public key: the
  * client only completes a hello with the holder of that key, so a wrong host behind
  * the name cannot pose as the node.
@@ -14,9 +14,9 @@ internal class NodeEntry(val country: String, val label: String, val host: Strin
 }
 
 internal object Nodes {
-    val FINLAND = NodeEntry(
+    val SHEARVPN = NodeEntry(
         country = "FI",
-        label = "Finland",
+        label = "ShearVPN",
         host = "p2p.shear.digital",
         port = 44044,
         publicHex = "d791b27329ea785c7077e756829ed6c3a1bbd0ae3d04e1780ed530dd9e2b6a7e304562fba69807a63734472eec857a96" +
@@ -27,7 +27,7 @@ internal object Nodes {
             "2c85eba5161cd22222bc32bb5be69181",
     )
 
-    val CATALOG: List<NodeEntry> = listOf(FINLAND)
+    val CATALOG: List<NodeEntry> = listOf(SHEARVPN)
 
     fun forCountry(country: String, catalog: List<NodeEntry> = CATALOG): NodeEntry? {
         val c = country.uppercase(Locale.ROOT)

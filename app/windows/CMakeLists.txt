@@ -43,6 +43,9 @@ function(APPLY_STANDARD_SETTINGS TARGET)
   target_compile_options(${TARGET} PRIVATE /EHsc)
   target_compile_definitions(${TARGET} PRIVATE "_HAS_EXCEPTIONS=0")
   target_compile_definitions(${TARGET} PRIVATE "$<$<CONFIG:Debug>:_DEBUG>")
+  # No build time in the binaries: a hash of the output stands where the time would be.
+  target_compile_options(${TARGET} PRIVATE /Brepro)
+  target_link_options(${TARGET} PRIVATE /Brepro)
 endfunction()
 
 # Flutter library and tool build rules.

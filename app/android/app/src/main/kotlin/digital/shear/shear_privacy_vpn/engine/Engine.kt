@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
 internal data class Status(
     val state: String = "off",
     val country: String = "FI",
-    val label: String = "Finland",
+    val label: String = "ShearVPN",
     val killSwitch: Boolean = false,
     val since: Long? = null,
     val error: String? = null,
@@ -81,6 +81,9 @@ internal class Timing(
     val pingEveryMs: Long = 10_000,
     val deadAfterMs: Long = 35_000,
     val retryAfterMs: Long = 3_000,
+    val resendEveryMs: Long = 1_000,
+    val busyMaxMs: Long = 10_000,
+    val receiptWaitMs: Long = 4_000,
 )
 
 internal class StopFlag {
@@ -93,7 +96,7 @@ internal class StopFlag {
 }
 
 /**
- * The tunnel engine: one session at a time to the Finland node (spv_engine/core.py).
+ * The tunnel engine: one session at a time to the ShearVPN node (spv_engine/core.py).
  *
  * States: off, connecting, on, lost (the link went quiet; the engine keeps trying and
  * keeps traffic in the tunnel, where it goes nowhere), error (a connect failed; nothing
@@ -121,7 +124,36 @@ internal class Engine(
     @Volatile
     private var platform: TunnelPlatform? = null
 
-    fun snapshot(): Map<String, Any?> = status.asMap(clock())
+    @Volatile
+    private var link: RptLink? = null
+
+    /** The bill the node advertises, and the credit Continuum handed over (memory only). */
+    val billing = ClientBilling()
+    private val receipts = Any()
+
+    fun snapshot(): Map<String, Any?> = status.asMap(clock()).also { it["billing"] = billing.asMap() }
+
+    /** The credit Continuum holds, shown to the node at once if connected. */
+    fun setCredit(secret: ByteArray, consentedRate: Long?): Map<String, Any?>? {
+        // The same credit, answered already, is not sent again (the node answers 16 a session).
+        if (billing.setCredit(secret, consentedRate)) link?.sendSealed(digital.shear.shear_privacy_vpn.rpt.Wire.CREDIT_USE, billing.creditUse())
+        return billing.asMap()
+    }
+
+    /** Passes a payment's opening to the node and returns its answer. */
+    fun receipt(creditId: ByteArray, value: Long, rho: ByteArray, r: ByteArray): Map<String, Any?> {
+        val tag = digital.shear.shear_privacy_vpn.rpt.Crypto.randomBytes(digital.shear.shear_privacy_vpn.rpt.Billing.TAG_LEN)
+        val payload = digital.shear.shear_privacy_vpn.rpt.Billing.packReceipt(creditId, value, rho, r, tag)
+        val l = link ?: return linkedMapOf("state" to "pending", "bytesLeft" to billing.left(), "reason" to "offline")
+        // One at a time, and its answer matched by its tag.
+        val got = synchronized(receipts) {
+            billing.expectAnswer(tag)
+            l.sendSealed(digital.shear.shear_privacy_vpn.rpt.Wire.RECEIPT, payload)
+            billing.waitAnswer(timing.receiptWaitMs)
+        } ?: return linkedMapOf("state" to "pending", "bytesLeft" to billing.left(), "reason" to "no answer")
+        billing.paidInto(creditId, got)
+        return linkedMapOf("state" to got.state, "bytesLeft" to got.bytesLeft, "reason" to got.reason)
+    }
 
     // ---- API (the app's channel and the loopback control API)
 
@@ -135,8 +167,13 @@ internal class Engine(
         val node = Nodes.forCountry(country, catalog)
         synchronized(lock) {
             if (want) return snapshot() // a running session is not disturbed
+            if (worker != null) {
+                // The last run is still closing: its ending would turn this request off. One
+                // run at a time, as on the desktop.
+                return snapshot() + mapOf("error" to STILL_STOPPING)
+            }
             if (node == null) {
-                status = Status(state = "error", error = ONLY_FINLAND)
+                status = Status(state = "error", error = ONLY_SHEARVPN)
                 return snapshot()
             }
             if (!host.hasConsent()) {
@@ -249,7 +286,7 @@ internal class Engine(
             }
             while (!stop.isSet) {
                 val link = try {
-                    RptLink.open(node, ip, stop, timing, p::protect)
+                    RptLink.open(node, ip, stop, timing, p::protect, billing)
                 } catch (e: Exception) {
                     if (stop.isSet) break
                     if (first && !guarded) {
@@ -278,8 +315,12 @@ internal class Engine(
                     p.protect(link.socket)
                     guarded = true
                     set(base.copy(state = "on", since = clock(), dns = "tunnel only", ipv6 = "blocked"), p)
+                    billing.newSession()
+                    this.link = link
                     link.pump(tun!!, clock)
                 } finally {
+                    this.link = null
+                    billing.sessionGone()
                     link.close(sayBye = bye || stop.isSet)
                 }
                 if (!stop.isSet) {
@@ -311,13 +352,14 @@ internal class Engine(
     }
 
     companion object {
-        const val ONLY_FINLAND = "Only Finland is offered."
+        const val ONLY_SHEARVPN = "Only ShearVPN is offered."
         const val NO_CONSENT = "Open Shear Privacy VPN and allow the VPN once."
         const val NOT_STARTED = "Open Shear Privacy VPN to connect."
-        const val NO_RESOLVE = "The Finland node's name did not resolve. Check the internet connection."
-        const val NOT_PROVEN = "The node did not prove it is the Finland node. Nothing was changed."
-        const val NO_ANSWER = "The Finland node did not answer."
-        const val NO_REACH = "Could not reach the Finland node. Nothing was changed."
+        const val STILL_STOPPING = "The last connection is still being closed. Try again in a moment."
+        const val NO_RESOLVE = "The ShearVPN node's name did not resolve. Check the internet connection."
+        const val NOT_PROVEN = "The node did not prove it is the ShearVPN node. Nothing was changed."
+        const val NO_ANSWER = "The ShearVPN node did not answer."
+        const val NO_REACH = "Could not reach the ShearVPN node. Nothing was changed."
         const val NO_TUNNEL = "Android did not allow the VPN. Open Shear Privacy VPN and allow the VPN once."
         const val REVOKED = "Android turned the VPN off. Another VPN app may have taken over."
         const val SYSTEM_KILL_SWITCH =

@@ -12,7 +12,7 @@ class NodesTest {
         val nodes = Repo.json("spv/nodes.json")["nodes"] as List<*>
         assertEquals(Nodes.CATALOG.size, nodes.size)
         val n = nodes[0] as Map<*, *>
-        val k = Nodes.FINLAND
+        val k = Nodes.SHEARVPN
         assertEquals(n["country"], k.country)
         assertEquals(n["label"], k.label)
         assertEquals(n["host"], k.host)
@@ -22,8 +22,8 @@ class NodesTest {
     }
 
     @Test
-    fun finlandOnly() {
-        assertSame(Nodes.FINLAND, Nodes.forCountry("fi"))
+    fun shearVpnOnly() {
+        assertSame(Nodes.SHEARVPN, Nodes.forCountry("fi"))
         assertNull(Nodes.forCountry("SE"))
         assertNull(Nodes.forCountry(""))
     }

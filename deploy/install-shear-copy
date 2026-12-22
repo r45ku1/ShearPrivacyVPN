@@ -1,0 +1,22 @@
+#!/bin/sh
+# Makes the chain view's own copy of the Shear code it loads (crypto/ and sentinel/ of the
+# operator's Shear checkout), owned by root, writable by root only, with no symlinks. The
+# chain view loads nothing else (spv_node/chain_view.mjs checks it before every start).
+# The checkout itself is only read. Run again after updating the checkout.
+#
+#   deploy/install-shear-copy <Shear checkout> [/opt/shear-privacy-vpn/shear]
+set -eu
+SRC="${1:?the Shear checkout}"
+DST="${2:-/opt/shear-privacy-vpn/shear}"
+umask 022
+rm -rf "$DST.new"
+mkdir -p "$DST.new"
+for d in crypto sentinel; do
+  cp -R "$SRC/$d" "$DST.new/$d"
+done
+if [ -f "$SRC/package.json" ]; then cp "$SRC/package.json" "$DST.new/package.json"; fi
+find "$DST.new" -type l -delete
+chown -R root:root "$DST.new"
+chmod -R u+rwX,go+rX,go-w "$DST.new"
+rm -rf "$DST"
+mv "$DST.new" "$DST"

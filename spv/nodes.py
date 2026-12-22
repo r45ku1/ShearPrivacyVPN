@@ -1,4 +1,4 @@
-"""The node catalog: one country, Finland.
+"""The node catalog: one exit, shown as ShearVPN.
 
 Each node is pinned by its ElGamal public key. A client only completes a hello with
 the holder of that key, so a wrong host behind the name cannot pose as the node.
@@ -42,7 +42,7 @@ def load_catalog(path: Path = CATALOG_PATH) -> list[NodeEntry]:
         e.public  # refuses a malformed key at load
         out.append(e)
     if [n.country for n in out] != ["FI"]:
-        raise ValueError("the catalog is Finland only")
+        raise ValueError("the catalog is ShearVPN only")
     return out
 
 

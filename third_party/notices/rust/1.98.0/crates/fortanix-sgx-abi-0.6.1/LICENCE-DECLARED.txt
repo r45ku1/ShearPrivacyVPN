@@ -1,0 +1,1 @@
+fortanix-sgx-abi-0.6.1 declares, in its Cargo.toml: license = "MPL-2.0"

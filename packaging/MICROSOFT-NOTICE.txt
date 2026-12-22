@@ -1,0 +1,17 @@
+Microsoft parts in the Windows pack of Shear Privacy VPN
+
+The Windows programs in this pack were built with Microsoft's C and C++ compiler.
+Two kinds of Microsoft "Distributable Code" are in them:
+
+- the start-up code the compiler links into each program (shear_privacy_vpn.exe,
+  spv-engine.exe and the DLLs built with it);
+- the Visual C++ runtime DLLs inside spv-engine.exe (vcruntime140.dll and
+  vcruntime140_1.dll), which python.org ships with Python.
+
+These parts are Microsoft's, under Microsoft's licence terms, not under this app's
+MIT licence. You may use them only as part of this program. You may not change,
+reverse engineer, decompile or disassemble them, except where the law allows it
+despite this limit. Microsoft gives no warranty for them through this program.
+
+The app itself also needs the Microsoft Visual C++ Redistributable (x64), which most
+PCs already have. It is not in this pack: get it from Microsoft if Windows asks for it.

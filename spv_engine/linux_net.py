@@ -8,7 +8,7 @@ While it is up:
   - DNS over HTTPS to the large public resolvers, mDNS and LLMNR may not leave outside
     the tunnel (spv_engine/leaks.py);
   - with the kill switch on, nothing at all leaves except into the tunnel and to the
-    Finland node itself.
+    ShearVPN node itself.
 The guard is put up before the routes move and taken down after they move back, and
 it stays up while a lost link is retried. A change to it is one nftables transaction
 (the table is never missing in between), and a guard a crashed run left is taken back
@@ -33,7 +33,12 @@ TABLE = "shear_privacy_vpn_client"
 
 
 def run(*args: str, check: bool = True, input: str | None = None) -> str:
-    p = subprocess.run(list(args), capture_output=True, text=True, input=input)
+    try:
+        p = subprocess.run(list(args), capture_output=True, text=True, input=input)
+    except OSError:
+        if check:
+            raise OSError(f"{args[0]} failed") from None
+        return ""  # a tool that is missing, when its answer does not matter
     if check and p.returncode != 0:
         raise OSError(f"{args[0]} failed")
     return p.stdout
@@ -155,15 +160,23 @@ class LinuxNet:
         so traffic waits on the quiet tunnel instead of leaving outside it (fail closed)."""
 
     def revert(self) -> None:
-        for cmd in reversed(self._routes):
-            self._run(*cmd, check=False)
-        self._routes.clear()
-        self._dns_down()
-        if self.tun is not None:
-            self.tun.close()
-            self.tun = None
-        self._run("ip", "link", "del", self.tun_name, check=False)
-        self._guard_down()
+        # Every step runs even when one before it fails (a resolv.conf that cannot be written
+        # back never leaves the device or the guard in place); the first failure is still said.
+        try:
+            for cmd in reversed(self._routes):
+                self._run(*cmd, check=False)
+            self._routes.clear()
+            self._dns_down()
+        finally:
+            try:
+                if self.tun is not None:
+                    self.tun.close()
+                    self.tun = None
+            finally:
+                try:
+                    self._run("ip", "link", "del", self.tun_name, check=False)
+                finally:
+                    self._guard_down()
 
     # ---- DNS
 

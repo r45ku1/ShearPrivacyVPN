@@ -1,4 +1,4 @@
-"""Live end-to-end check of the Linux engine against the Finland node.
+"""Live end-to-end check of the Linux engine against the ShearVPN node.
 
 Run as root on a Linux test host:
   python3 -s -B tests/e2e_netns.py <scratch dir> <whoami.akamai.net answer read on the node>
@@ -6,14 +6,14 @@ Run as root on a Linux test host:
 The engine's outer UDP socket is made in the host's network; everything else (the
 TUN, the routes, DNS, the leak guard and the programs that test them) runs in a
 network namespace of its own that has no other way out. So every byte those programs
-send must cross the tunnel to Finland, and nothing of the host is changed: the
+send must cross the tunnel to ShearVPN, and nothing of the host is changed: the
 namespace and the scratch dir are removed at the end.
 
 Checks:
   1. the engine comes up (state on) through a real handshake with the pinned node;
   2. the exit country seen by the internet is FI, and the exit address is not the host's;
   3. DNS: the namespace's resolver is the tunnel gateway, names resolve, and the
-     upstream resolver the internet sees is the Finland node's own;
+     upstream resolver the internet sees is the ShearVPN node's own;
   4. IPv6 does not leave;
   5. clean disconnect: the node forgets the session (a sealed ping with the old
      session gets no answer), the TUN, the guard and resolv.conf are gone/restored.
@@ -105,7 +105,7 @@ def main() -> int:
         r = in_ns(scratch, "getent ahostsv4 shear.digital | head -1")
         results["name_resolves_in_tunnel"] = bool(r.stdout.strip())
         # The resolver the internet sees for our queries (Akamai's whoami answers with it).
-        # It must be the resolver the Finland node itself uses (passed in as argv[2],
+        # It must be the resolver the ShearVPN node itself uses (passed in as argv[2],
         # read on the node): then DNS left through the node, not from this host.
         seen = in_ns(scratch, "getent ahosts whoami.akamai.net | cut -d' ' -f1 | sort -u | head -1").stdout.strip()
         node_seen = sys.argv[2] if len(sys.argv) > 2 else ""

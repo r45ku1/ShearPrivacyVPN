@@ -5,6 +5,8 @@ package digital.shear.shear_privacy_vpn.control
  * null; reads any JSON value (objects as maps, arrays as lists, numbers as Long or Double).
  */
 internal object MiniJson {
+    private val NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+    private val INTEGER = Regex("-?(0|[1-9][0-9]*)")
     class JsonException(message: String) : Exception(message)
 
     fun write(v: Any?): String = StringBuilder().also { put(it, v) }.toString()
@@ -164,7 +166,10 @@ internal object MiniJson {
                             't' -> sb.append('\t')
                             'u' -> {
                                 if (i + 4 > s.length) throw JsonException("escape")
-                                sb.append(s.substring(i, i + 4).toIntOrNull(16)?.toChar() ?: throw JsonException("escape"))
+                                val hex = s.substring(i, i + 4)
+                                // Four hex digits exactly: no sign, as every other JSON parser here.
+                                if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) throw JsonException("escape")
+                                sb.append(hex.toInt(16).toChar())
                                 i += 4
                             }
                             else -> throw JsonException("escape $e")
@@ -181,8 +186,9 @@ internal object MiniJson {
             if (i < s.length && s[i] == '-') i++
             while (i < s.length && (s[i].isDigit() || s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i] == '+' || s[i] == '-')) i++
             val t = s.substring(start, i)
-            if (t.isEmpty() || t == "-") throw JsonException("value")
-            return t.toLongOrNull() ?: t.toDoubleOrNull() ?: throw JsonException("number")
+            if (!NUMBER.matches(t)) throw JsonException("number") // JSON's grammar only: no +1, 01, 1.
+            if (INTEGER.matches(t)) return t.toLongOrNull() ?: java.math.BigInteger(t)
+            return t.toDoubleOrNull() ?: throw JsonException("number")
         }
     }
 }

@@ -1,0 +1,45 @@
+[Unit]
+Description=Shear Privacy VPN chain view (which payments the chain holds; memory only, no logs)
+After=network-online.target
+Wants=network-online.target
+PartOf=shear-privacy-vpn-node.service
+
+[Service]
+Type=simple
+# Its own system user (see docs/BILLING.md): it parses what the wallet service sends, so it
+# holds nothing of root's.
+User=spv-chain
+Group=spv-chain
+# Its config and the Sentinel's genesis pay file stay root-only; systemd hands them over.
+LoadCredential=chain-view.json:/etc/shear-privacy-vpn/chain-view.json
+LoadCredential=genesis-pay:/etc/shear-privacy-vpn/genesis-pay.txt
+ExecStart=/usr/local/bin/node /opt/shear-privacy-vpn/spv_node/chain_view.mjs --config ${CREDENTIALS_DIRECTORY}/chain-view.json
+WorkingDirectory=/opt/shear-privacy-vpn
+Restart=on-failure
+RestartSec=10
+StandardOutput=null
+StandardError=null
+LogLevelMax=warning
+RuntimeDirectory=shear-privacy-vpn-chain
+RuntimeDirectoryMode=0750
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+SystemCallFilter=@system-service
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=512M

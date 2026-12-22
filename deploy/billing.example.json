@@ -1,0 +1,7 @@
+{
+  "payCodeFile": "/etc/shear-privacy-vpn/pay.txt",
+  "rate": 1000000000,
+  "graceBytes": 33554432,
+  "minConf": 9,
+  "chainView": "/run/shear-privacy-vpn-chain/chain.sock"
+}

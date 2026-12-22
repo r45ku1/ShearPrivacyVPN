@@ -1,4 +1,4 @@
-"""Live end-to-end check on Windows, against the Finland node (run elevated).
+"""Live end-to-end check on Windows, against the ShearVPN node (run elevated).
 
     python -B tests/e2e_windows.py RESULT.json NODE_WHOAMI
 

@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "digital.shear" "\0"
-            VALUE "FileDescription", "shear_privacy_vpn" "\0"
+            VALUE "CompanyName", "Raskul" "\0"
+            VALUE "FileDescription", "Shear Privacy VPN" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "shear_privacy_vpn" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 digital.shear. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) Raskul and contributors. MIT licence." "\0"
             VALUE "OriginalFilename", "shear_privacy_vpn.exe" "\0"
-            VALUE "ProductName", "shear_privacy_vpn" "\0"
+            VALUE "ProductName", "Shear Privacy VPN" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

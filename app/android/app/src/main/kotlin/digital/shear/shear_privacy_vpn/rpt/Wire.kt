@@ -27,15 +27,23 @@ internal object Wire {
     /** Client to node: the cookie, then the same CLIENT_HELLO frame. */
     const val HELLO_COOKIE = 0x08
     const val COOKIE_LEN = 16
+    /** Billing (docs/BILLING.md), sealed like DATA. */
+    const val BILL_INFO = 0x09
+    const val CREDIT_USE = 0x0a
+    const val RECEIPT = 0x0b
+    const val CREDIT = 0x0c
+    /** Node to client: cookie[16] wait_ms[u16]; a good hello it cannot take now. */
+    const val BUSY = 0x0d
 
-    fun isSessionType(t: Int) = t == DATA || t == PING || t == PONG || t == BYE
+    fun isSessionType(t: Int) = t == DATA || t == PING || t == PONG || t == BYE ||
+        t == BILL_INFO || t == CREDIT_USE || t == RECEIPT || t == CREDIT
 
     /** The frame type, or -1 when it is not an RPT3 frame of a known type. */
     fun peekType(data: ByteArray, len: Int = data.size): Int {
         if (len < HEADER_LEN) return -1
         for (i in 0 until 4) if (data[i] != MAGIC[i]) return -1
         val t = data[4].toInt() and 0xff
-        return if (t in CLIENT_HELLO..HELLO_COOKIE) t else -1
+        return if (t in CLIENT_HELLO..BUSY) t else -1
     }
 
     fun packCookie(cookie: ByteArray): ByteArray {
@@ -47,6 +55,17 @@ internal object Wire {
     fun parseCookie(data: ByteArray, len: Int = data.size): ByteArray? {
         if (peekType(data, len) != COOKIE || len != HEADER_LEN + COOKIE_LEN) return null
         return data.copyOfRange(HEADER_LEN, len)
+    }
+
+    fun packBusy(cookie: ByteArray, waitMs: Int): ByteArray {
+        require(cookie.size == COOKIE_LEN && waitMs in 1..0xffff) { "bad BUSY" }
+        return cat(MAGIC, byteArrayOf(BUSY.toByte()), cookie, u16(waitMs))
+    }
+
+    /** The cookie it echoes and how long to wait, or null when the frame is not exactly a BUSY. */
+    fun parseBusy(data: ByteArray, len: Int = data.size): Pair<ByteArray, Int>? {
+        if (peekType(data, len) != BUSY || len != HEADER_LEN + COOKIE_LEN + 2) return null
+        return Pair(data.copyOfRange(HEADER_LEN, HEADER_LEN + COOKIE_LEN), readU16(data, HEADER_LEN + COOKIE_LEN))
     }
 
     fun packHelloCookie(cookie: ByteArray, clientHello: ByteArray): ByteArray {

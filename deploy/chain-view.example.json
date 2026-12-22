@@ -1,0 +1,7 @@
+{
+  "shear": "/opt/shear-privacy-vpn/shear",
+  "wallet": "localhost:30404",
+  "sentinelArgs": ["--network", "testnet", "--genesis", "<as the Sentinel>", "--genesis-pay-file", "credential:genesis-pay"],
+  "socket": "/run/shear-privacy-vpn-chain/chain.sock",
+  "window": 20000
+}

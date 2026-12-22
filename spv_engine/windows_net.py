@@ -26,7 +26,7 @@ complement of X, given as ranges. While the guard is up:
     once, and the copies meant for the other adapters' servers hit the port-53 rule.
   - IPv6 may not leave the machine (the tunnel is IPv4), except link-local and
     link-scope multicast (fe80::/10, ff02::/16: neighbour discovery).
-  - with the kill switch on, IPv4 may leave only from the tunnel address, to the Finland
+  - with the kill switch on, IPv4 may leave only from the tunnel address, to the ShearVPN
     node (UDP to its port only) or to loopback. The local LAN is not allowed (strict).
 The guard goes up before the routes move and comes down last, and it stays up while a
 lost link is retried.
@@ -181,7 +181,7 @@ def guard_commands(node_ip: str, node_port: int, kill_switch: bool, vpn_ip: str,
     _check_node(node_ip, node_port)
     me = ipaddress.IPv4Address(vpn_ip)
     if me not in TUNNEL_NET or str(me) == GATEWAY or me in (TUNNEL_NET.network_address, TUNNEL_NET.broadcast_address):
-        raise OSError("The Finland node sent tunnel settings this app does not use.")
+        raise OSError("The ShearVPN node sent tunnel settings this app does not use.")
     not_gw = ipv4_except(f"{GATEWAY}/32") + "," + ipv6_except(IPV6_NOT_ROUTED)
     outside = ipv4_except(f"{vpn_ip}/32")
     doh = ",".join(DOH_RESOLVERS_V4)
@@ -328,17 +328,17 @@ def check_params(params) -> None:
         gw = ipaddress.IPv4Address(params.gateway_ip)
         mtu = int(params.mtu)
     except (ValueError, TypeError):
-        raise OSError("The Finland node sent tunnel settings this app does not use.") from None
+        raise OSError("The ShearVPN node sent tunnel settings this app does not use.") from None
     if (str(gw) != GATEWAY or vpn not in TUNNEL_NET or vpn in (TUNNEL_NET.network_address, gw,
                                                              TUNNEL_NET.broadcast_address)
             or not 576 <= mtu <= 1500):
-        raise OSError("The Finland node sent tunnel settings this app does not use.")
+        raise OSError("The ShearVPN node sent tunnel settings this app does not use.")
 
 
 def _check_node(node_ip: str, node_port: int) -> None:
     ip = ipaddress.IPv4Address(node_ip)
     if ip in TUNNEL_NET or ip in LOOPBACK4 or not 0 < int(node_port) < 65536:
-        raise OSError("The Finland node's address cannot be used.")
+        raise OSError("The ShearVPN node's address cannot be used.")
 
 
 def ip_to_dword(ip: str) -> int:
@@ -695,7 +695,7 @@ def best_route(dest: str) -> tuple[str, int]:
     fn.argtypes = [w.DWORD, w.DWORD, ctypes.POINTER(Row)]
     fn.restype = w.DWORD
     if fn(ip_to_dword(dest), 0, ctypes.byref(row)) != 0 or not row.ifindex:
-        raise OSError("There is no route to the Finland node. Check the internet connection.")
+        raise OSError("There is no route to the ShearVPN node. Check the internet connection.")
     return on_link(dword_to_ip(row.nexthop), dest), int(row.ifindex)
 
 
@@ -749,7 +749,7 @@ def route_to_node(node_ip: str, tunnel_if: int | None) -> tuple[str, int]:
         return via
     d = pick_default_route(default_routes(), tunnel_if)
     if d is None:
-        raise OSError("There is no route to the Finland node. Check the internet connection.")
+        raise OSError("There is no route to the ShearVPN node. Check the internet connection.")
     return on_link(d[0], node_ip), d[1]
 
 
