@@ -9,7 +9,8 @@
 # from a tunnel address that comes in on another interface (forged). Nothing from another
 # interface reaches the gateway's resolver or opens a connection into the tunnel, and no
 # program on the host sends into the tunnel but the resolver's answers. Clients reach the
-# internet through the exit NAT, never the host itself nor a private or link-local network.
+# internet through the exit NAT, only as part of a connection the kernel knows, and never the host
+# itself nor a private or link-local network.
 set -eu
 ACTION="${1:?up|down}"
 RUN="${SPV_RUN:-/run/shear-privacy-vpn}"
@@ -91,6 +92,7 @@ table inet shear_privacy_vpn_guard {
   chain forward { type filter hook forward priority -10; policy accept;
     iifname != "$TUN" ip saddr $NET drop
     iifname "$TUN" ip daddr $PRIVATE drop
+    iifname "$TUN" ct state invalid drop
     oifname "$TUN" ct state established,related accept
     oifname "$TUN" drop
     $OTHERS
@@ -117,6 +119,7 @@ table ip shear_privacy_vpn {
   chain forward { type filter hook forward priority -10;
     iifname != "$TUN" ip saddr $NET drop
     iifname "$TUN" ip daddr $PRIVATE drop
+    iifname "$TUN" ct state invalid drop
     iifname "$TUN" accept
     oifname "$TUN" ct state established,related accept
     oifname "$TUN" drop

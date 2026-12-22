@@ -1,6 +1,6 @@
 """Build the desktop release for this platform (Windows or Linux) into dist/.
 
-    python tools/build_desktop.py [--version 1.0.0] [--wintun-zip PATH]
+    python tools/build_desktop.py [--version 1.0.1] [--wintun-zip PATH]
 
 A release is built only from the committed head, never from a working tree, and only in a
 neutral folder (NEUTRAL), so no path of the builder's machine can reach a binary: the head
@@ -54,8 +54,22 @@ GENERIC_HOSTS = {"localhost", "build", "runner", "ubuntu", "debian", "fedora", "
 # machines, real name, e-mail): never in a pack, and never written into this repo either.
 MARKS_FILE_ENV = "SPV_LEAK_MARKS"
 MARKS_FILE = Path.home() / ".config" / "shear-privacy-vpn" / "leak-marks.txt"
+# The Visual C++ runtime the app needs, version 14.44.35112, from the redistributable files of
+# Visual Studio 2022 (VC_REDIST_DIR names another copy of that folder).
+VC_RUNTIME = {
+    "msvcp140.dll": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+    "vcruntime140.dll": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+    "vcruntime140_1.dll": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+}
+VC_REDIST = "Microsoft Visual Studio/2022/*/VC/Redist/MSVC/14.44.35112/x64/Microsoft.VC143.CRT"
 # Signed binaries shipped exactly as their makers built them: their own link times stay.
-UPSTREAM_PES = {"wintun.dll", "flutter_windows.dll"}
+UPSTREAM_PES = {"wintun.dll", "flutter_windows.dll", *VC_RUNTIME}
+# What Windows 10 and 11 bring themselves, of all the binaries in the pack ask for.
+WINDOWS_DLLS = {f"{n}.dll" for n in (
+    "advapi32 bcrypt cfgmgr32 crypt32 d3d9 dbghelp dwmapi dxgi gdi32 imm32 iphlpapi kernel32 nci ntdll ole32 oleacc "
+    "oleaut32 opengl32 propsys psapi rpcrt4 setupapi shell32 shlwapi uiautomationcore user32 version winmm ws2_32").split()}
+# Asked for by a plugin DLL the app never loads on Windows (the Java bridge of the Android side).
+NEVER_LOADED = {("dartjni.dll", "jvm.dll")}
 
 
 # ---- the committed head, in the neutral folder
@@ -401,6 +415,32 @@ def pe_info(data: bytes) -> dict:
             "debug": [t for _, t, _ in entries], "entries": entries}
 
 
+def pe_imports(data: bytes) -> set[str]:
+    """The names, in lower case, of the DLLs a 64-bit PE file asks for, at its start or later."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec, opt_size = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    if data[pe : pe + 4] != b"PE\0\0" or struct.unpack_from("<H", data, opt)[0] != 0x20B:
+        raise ValueError("not a 64-bit PE file")
+    secs = [struct.unpack_from("<IIII", data, opt + opt_size + 40 * k + 8) for k in range(nsec)]
+
+    def at(rva: int) -> int:
+        for vsize, va, rsize, raw in secs:
+            if va <= rva < va + max(vsize, rsize):
+                return raw + rva - va
+        raise ValueError("an import outside every section")
+
+    names = set()
+    for entry, size, name in ((1, 20, 12), (13, 32, 4)):  # the import table, the delay-load table
+        rva = struct.unpack_from("<I", data, opt + 112 + 8 * entry)[0]
+        k = at(rva) if rva else 0
+        while rva and struct.unpack_from("<I", data, k + name)[0]:
+            s = at(struct.unpack_from("<I", data, k + name)[0])
+            names.add(data[s : data.index(b"\0", s)].decode("ascii").lower())
+            k += size
+    return names
+
+
 REPRO = 16  # the debug entry /Brepro adds: the times in the file are a hash of its contents
 
 
@@ -521,12 +561,40 @@ def engine() -> Path:
 
 def pack_docs(out: Path, windows: bool) -> None:
     """The licence, credits, readme and licence checks; on Windows also the notice for the
-    Microsoft parts (the owner's choice: the notice ships, the Redistributable does not)."""
+    Microsoft parts."""
     for f in ("LICENSE", "CREDITS.md", "README.md"):
         shutil.copy2(ROOT / f, out / f)
     shutil.copy2(ROOT / "docs" / "LICENCE-CHECKS.md", out / "LICENCE-CHECKS.md")
     if windows:
         shutil.copy2(ROOT / "packaging" / "MICROSOFT-NOTICE.txt", out / "MICROSOFT-NOTICE.txt")
+
+
+def add_vc_runtime(out: Path, src: Path | None = None) -> None:
+    """Puts the Visual C++ runtime beside the app, as Microsoft built and signed it, so the
+    app starts on a Windows that never had it."""
+    if src is None:
+        named = os.environ.get("VC_REDIST_DIR")
+        roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)")]
+        found = [Path(named)] if named else [d for r in roots if r for d in sorted(Path(r).glob(VC_REDIST))]
+        if not found:
+            raise SystemExit("the Visual C++ runtime 14.44.35112 is not on this PC (set VC_REDIST_DIR)")
+        src = found[0]
+    for name, want in VC_RUNTIME.items():
+        data = (src / name).read_bytes() if (src / name).is_file() else b""
+        if hashlib.sha256(data).hexdigest() != want:
+            raise SystemExit(f"{name}: not the pinned Visual C++ runtime, nothing is packed")
+        (out / name).write_bytes(data)
+
+
+def check_self_contained(folder: Path) -> None:
+    """Stops the build when a Windows binary in the pack asks for a DLL that neither the pack
+    nor Windows itself brings."""
+    have = {p.name.lower() for p in folder.iterdir()}
+    lacks = [f"{p.name} needs {n}" for p in sorted(folder.rglob("*")) if p.suffix.lower() in (".exe", ".dll")
+             for n in sorted(pe_imports(p.read_bytes()))
+             if n not in have and n not in WINDOWS_DLLS and not is_ucrt(n) and (p.name.lower(), n) not in NEVER_LOADED]
+    if lacks:
+        raise SystemExit("the pack lacks: " + "; ".join(lacks))
 
 
 def built_pes(folder: Path) -> list[Path]:
@@ -822,7 +890,7 @@ def in_neutral(argv: list[str]) -> Path:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--version", default="1.0.1")
     ap.add_argument("--wintun-zip")
     ap.add_argument("--here", action="store_true", help="build in this folder (only NEUTRAL)")
     ap.add_argument("--scan", nargs="+", metavar="PACK", help="scan built packs with the marks, build nothing")
@@ -879,7 +947,9 @@ def main(argv=None) -> int:
         # The runner is linked with /Brepro: a hash, not a time, in its header and debug entries.
         if REPRO not in pe_info((out / "shear_privacy_vpn.exe").read_bytes())["debug"]:
             raise SystemExit("shear_privacy_vpn.exe was not linked with /Brepro")
+        add_vc_runtime(out)
         clear_build_times(out)
+        check_self_contained(out)
     leak_gate(out)
     DIST.mkdir(exist_ok=True)
     if WIN:

@@ -8,7 +8,8 @@ What the node keeps, and nothing more:
     as such a payment can never be found on chain again. The file changes as credit is used,
     so it should be left out of backups: copies of it over time would show each credit's use;
   - in memory only: each session's credit and whether it ran empty, and the grace each
-    address used this hour, under a keyed hash made new at every start (GraceBook).
+    address used this hour, and what it used of the wallet path, under a keyed hash made new at
+    every start (GraceBook, spv_node/wallet_path.py).
 No address, no time, no session history and no traffic log is written anywhere.
 
 The chain is read through the host's chain view helper (spv_node/chain_view.mjs), on a
@@ -44,6 +45,8 @@ from spv.billing import (
     pay_code_addr,
     receipt_tag,
 )
+
+from .wallet_path import WalletPathConfig
 
 DEFAULT_GRACE = 32 << 20  # bytes each source address may use each hour before it pays
 DEFAULT_MIN_CONF = 9  # as many as Spendable needs
@@ -99,12 +102,14 @@ class BillingConfig:
     pay_code: str
     chain_view: str
     keep_blocks: int = DEFAULT_KEEP_BLOCKS
+    wallet_path: WalletPathConfig | None = None  # what a session with no credit still reaches
 
     @classmethod
     def load(cls, path: Path | str) -> "BillingConfig":
         """The node's runtime billing config (root-only, never in a repo or a pack):
         {"payCodeFile": path, "rate": rho per GiB, "chainView": socket path,
-         "graceBytes": n?, "minConf": n?, "keepBlocks": n?}. Refuses anything it cannot use,
+         "graceBytes": n?, "minConf": n?, "keepBlocks": n?,
+         "walletPath": {...}? (WalletPathConfig.parse)}. Refuses anything it cannot use,
         and a config or pay code file anyone but its owner may write."""
         p = Path(path)
         text = _trusted_text(p, "config")
@@ -117,6 +122,7 @@ class BillingConfig:
         rate, grace, min_conf = o.get("rate"), o.get("graceBytes", DEFAULT_GRACE), o.get("minConf", DEFAULT_MIN_CONF)
         keep = o.get("keepBlocks", DEFAULT_KEEP_BLOCKS)
         view = o.get("chainView")
+        path = WalletPathConfig.parse(o["walletPath"]) if "walletPath" in o else None
         for name, v, low in (("rate", rate, 1), ("graceBytes", grace, 0), ("minConf", min_conf, 1), ("keepBlocks", keep, MIN_KEEP_BLOCKS)):
             if type(v) is not int or v < low or v >= 1 << 63:
                 raise ValueError(f"billing config: bad {name}")
@@ -129,7 +135,7 @@ class BillingConfig:
             pay_code_addr(code)
         except (OSError, BillingError):
             raise ValueError("billing config: the pay code file holds no pay code") from None
-        return cls(rate=rate, grace=grace, min_conf=min_conf, pay_code=code, chain_view=view, keep_blocks=keep)
+        return cls(rate=rate, grace=grace, min_conf=min_conf, pay_code=code, chain_view=view, keep_blocks=keep, wallet_path=path)
 
 
 class CreditStore:
@@ -408,6 +414,10 @@ class GraceBook:
         e = self._entry(tag, now)
         if e is not None:
             e[1] += n
+
+    def prune(self, now: float) -> None:
+        """Deletes what an address used once its hour is up."""
+        self._used = {k: e for k, e in self._used.items() if now - e[0] < GRACE_WINDOW}
 
 
 @dataclass

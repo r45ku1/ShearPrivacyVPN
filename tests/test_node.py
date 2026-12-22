@@ -267,13 +267,15 @@ class C1231Node(unittest.TestCase):
         port = f.tcp.getsockname()[1]
         conns = []
         try:
-            for _ in range(dns.TCP_WORKERS + 20):
-                s = socket.create_connection(("127.0.0.1", port), timeout=2)
-                conns.append(s)
+            for i in range(dns.TCP_WORKERS + 20):
                 try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=2)
+                    conns.append(s)
                     s.sendall(b"\x00\x0c" + b"q" * 12)
-                except OSError:
-                    pass  # past its share: reset at once, never left waiting in the listen queue
+                except ConnectionError:
+                    # Past its share: reset at once (even before connect() returns), never left
+                    # waiting in the listen queue. Within its share no connection is refused.
+                    self.assertGreaterEqual(i, dns.TCP_PER_CLIENT)
             time.sleep(0.5)
             busy = [t for t in threading.enumerate() if t.name.startswith("spv-dns-tcp")]
             self.assertLessEqual(len(busy), dns.TCP_WORKERS + 1)  # the workers and the accept loop
@@ -351,10 +353,76 @@ class NodeFreedAddress(unittest.TestCase):
         self.assertEqual(tries, ["10.77.0.2"] * 3)  # failed, cleared, cleared again before reuse
         self.assertIn("10.77.0.2", node._cleared)
 
+    def test_a_start_clears_what_the_last_run_left_or_stops(self):
+        did = []
+        net = Node(KEY, "10.77.0.0/29", 1380).net
+        server.clear_all_or_stop(net, lambda ip: did.append(ip) or True)
+        self.assertEqual(did, [f"10.77.0.{i}" for i in range(1, 7)])
+        with self.assertRaises(SystemExit):
+            server.clear_all_or_stop(net, lambda ip: False)
+
+        def broken(ip):
+            raise OSError("no")
+        with self.assertRaises(SystemExit):
+            server.clear_all_or_stop(net, broken)
+
     def test_a_node_that_cannot_clear_flows_does_not_start(self):
         with self.assertRaises(SystemExit):
-            server.conntrack_or_stop(lambda name: None)
-        server.conntrack_or_stop(lambda name: "/usr/sbin/conntrack")
+            server.conntrack_or_stop(lambda name: None, lambda: False)
+        self.assertEqual(server.conntrack_or_stop(lambda name: "/usr/sbin/conntrack", lambda: False), server.FlowClearer._conntrack)
+        with self.assertRaises(SystemExit):  # a command would show who used the path, and how long
+            server.conntrack_or_stop(lambda name: "/usr/sbin/conntrack", lambda: False, path=True)
+        self.assertEqual(server.conntrack_or_stop(lambda name: None, lambda: True, path=True), server.FlowClearer._flows)
+
+    def test_what_a_node_does_on_an_older_kernel(self):
+        from unittest import mock
+
+        ran = []
+        node = Node(KEY, "10.77.0.0/29", 1380)
+        dns = mock.Mock()
+        with mock.patch.object(server.flows, "works", lambda: False), mock.patch.object(server.shutil, "which", lambda name: name), \
+                mock.patch.object(server.FlowClearer, "_conntrack", lambda ip: ran.append(ip) or True), \
+                mock.patch.object(server.flows, "clear", side_effect=AssertionError("it cannot")):
+            server.clear_flows_or_stop(node, dns)
+            self.assertEqual(ran, [f"10.77.0.{i}" for i in range(1, 7)])
+            node.on_free("10.77.0.2")
+            end = time.monotonic() + 3
+            while len(ran) < 7 and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertEqual(ran[6:], ["10.77.0.2"])
+            dns.forget_and_wait.assert_called_with("10.77.0.2")  # first: its lookups are closed
+            node.wallet_path = object()
+            with self.assertRaises(SystemExit):
+                server.clear_flows_or_stop(node, dns)
+        self.assertEqual(len(ran), 7)
+
+    def test_the_kernels_refusal_is_heard(self):
+        import errno
+        from unittest import mock
+
+        from spv_node import flows
+
+        code = [0]
+
+        class Netlink:
+            def __init__(self, *a): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def settimeout(self, t): pass
+            def send(self, msg): pass
+            def recv(self, n): return struct.pack("=IHHIIi", 36, 2, 0, 1, 0, -code[0]) + bytes(16)
+
+        with mock.patch.object(flows.socket, "socket", Netlink), mock.patch.object(flows.socket, "AF_NETLINK", 16, create=True):
+            flows.keep(bytes(6), bytes(6))
+            self.assertTrue(flows.works())
+            code[0] = errno.ENOENT  # the kernel forgot that one already
+            flows.keep(bytes(6), bytes(6))
+            for code[0] in (errno.EINVAL, errno.EPERM):
+                self.assertFalse(flows.works())
+                with self.assertRaises(OSError):
+                    flows.keep(bytes(6), bytes(6))
+                with self.assertRaises(OSError):
+                    flows.clear("10.77.0.2")
 
     def test_nothing_from_the_host_reaches_a_client_but_the_resolvers_answers(self):
         c, params = self.h.join()

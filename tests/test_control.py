@@ -3,6 +3,7 @@ import json
 import shutil
 import tempfile
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -332,7 +333,8 @@ class ControlOneEngineOnePort(unittest.TestCase):
     req = Control.req
 
     def test_no_other_program_can_bind_the_port_beside_it(self):
-        self.assertFalse(ControlServer.allow_reuse_address)
+        # On Windows SO_REUSEADDR would let another program share the port; on Linux it does not.
+        self.assertEqual(ControlServer.allow_reuse_address, sys.platform != "win32")
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(s.close)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -369,6 +371,23 @@ class ControlNewCodeAndPort(unittest.TestCase):
         self.assertEqual(self.req("GET", "/v1/status", code=self.code)[0], 401)
         self.assertEqual(self.req("GET", "/v1/status", code=new)[0], 200)
         self.assertEqual(self.engine.calls, [], "the tunnel is not touched")
+
+    def test_the_old_code_is_out_before_the_new_one_is_answered_for(self):
+        from unittest import mock
+
+        import spv_engine.control as control
+
+        new, held, reply = new_pairing_code(), [], control._Handler._reply
+
+        def spy(handler, *a):
+            held.append(handler.server.key)
+            reply(handler, *a)
+
+        self.file.write_text(new + "\n", encoding="utf-8")
+        with mock.patch.object(control._Handler, "_reply", spy):
+            st, _ = self.req("POST", "/v1/code", {}, code=self.code, seal={"code": normalise_code(new).encode()})
+        self.assertEqual((st, held), (200, [ca.control_key(normalise_code(new))]))
+        self.assertTrue(self.proof, "and still proved with the code it was asked with")
 
     def test_a_code_the_pairing_file_does_not_hold_is_refused(self):
         # Holding the code is not enough to set a new one: a program that knows it (the

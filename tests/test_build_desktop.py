@@ -5,6 +5,7 @@ import importlib.util
 import io
 import zlib
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:  # run directly too, not only from the suite
@@ -286,6 +288,92 @@ class PackHasNoBuildTime(unittest.TestCase):
         self.assertEqual(out.getvalue().strip(), "ok")
 
 
+def pe_asking_for(*names, delayed=()):
+    """A 64-bit PE file of one section whose import tables name these DLLs."""
+    d = bytearray(0x1000)
+    struct.pack_into("<I", d, 0x3C, 0x40)
+    d[0x40:0x44] = b"PE\0\0"
+    struct.pack_into("<H", d, 0x46, 1)
+    struct.pack_into("<H", d, 0x54, 240)
+    opt = 0x58
+    struct.pack_into("<H", d, opt, 0x20B)
+    struct.pack_into("<IIII", d, opt + 240 + 8, 0xE00, 0x1000, 0xE00, 0x200)
+    text = 0x800
+    for entry, size, field, table, asked in ((1, 20, 12, 0x200, names), (13, 32, 4, 0x500, delayed)):
+        if asked:
+            struct.pack_into("<I", d, opt + 112 + 8 * entry, 0x1000 + table - 0x200)
+        for k, n in enumerate(asked):
+            struct.pack_into("<I", d, table + size * k + field, 0x1000 + text - 0x200)
+            d[text : text + len(n)] = n.encode()
+            text += len(n) + 1
+    return bytes(d)
+
+
+class OneVersion(unittest.TestCase):
+    def test_every_part_carries_the_same_version(self):
+        def find(path, pattern):
+            return re.findall(pattern, (ROOT / path).read_text(encoding="utf-8"), re.M)
+        want = find("spv/__init__.py", r'^__version__ = "([0-9.]+)"$')
+        self.assertEqual(len(want), 1)
+        for path, pattern in (("app/pubspec.yaml", r"^version: ([0-9.]+)\+[0-9]+$"),
+                              ("app/windows/runner/Runner.rc", r'^#define VERSION_AS_STRING "([0-9.]+)"$'),
+                              ("tools/build_desktop.py", r'"--version", default="([0-9.]+)"'),
+                              ("tools/build_android.py", r'"--version", default="([0-9.]+)"'),
+                              ("README.md", r"ShearPrivacyVPN-([0-9.]+)-windows-x64")):
+            self.assertEqual(find(path, pattern), want, path)
+        number = want[0].replace(".", ",") + ",0"
+        self.assertEqual(find("app/windows/runner/Runner.rc", r"^#define VERSION_AS_NUMBER ([0-9,]+)$"), [number])
+
+
+class SelfContained(unittest.TestCase):
+    """The Windows pack brings every DLL that Windows itself does not."""
+
+    def test_a_pack_that_lacks_a_dll_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            (out / "app.exe").write_bytes(pe_asking_for("KERNEL32.dll", "MSVCP140.dll", "api-ms-win-crt-heap-l1-1-0.dll"))
+            with self.assertRaisesRegex(SystemExit, "app.exe needs msvcp140.dll$"):
+                bd.check_self_contained(out)
+            (out / "msvcp140.dll").write_bytes(pe_asking_for("KERNEL32.dll"))
+            bd.check_self_contained(out)
+            (out / "late.dll").write_bytes(pe_asking_for("KERNEL32.dll", delayed=["other.dll"]))
+            with self.assertRaisesRegex(SystemExit, "late.dll needs other.dll$"):
+                bd.check_self_contained(out)
+
+    def test_the_runtime_is_never_taken_for_windows_own_and_no_binary_is_passed_over(self):
+        self.assertFalse(bd.WINDOWS_DLLS & set(bd.VC_RUNTIME))
+        for name, asks, ok in (("dartjni.dll", "jvm.dll", True), ("app.exe", "jvm.dll", False), ("data/part.dll", "other.dll", False)):
+            with tempfile.TemporaryDirectory() as td:
+                (Path(td) / "data").mkdir()
+                (Path(td) / name).write_bytes(pe_asking_for(asks))
+                if ok:
+                    bd.check_self_contained(Path(td))
+                else:
+                    with self.assertRaisesRegex(SystemExit, f"{Path(name).name} needs {asks}$"):
+                        bd.check_self_contained(Path(td))
+
+    def test_only_the_pinned_runtime_goes_in_and_it_stays_as_microsoft_signed_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            src.mkdir()
+            out.mkdir()
+            for n in bd.VC_RUNTIME:
+                (src / n).write_bytes(n.encode())
+            with self.assertRaisesRegex(SystemExit, "not the pinned"):
+                bd.add_vc_runtime(out, src)
+            self.assertEqual(list(out.iterdir()), [])
+            good = {n: bd.hashlib.sha256(n.encode()).hexdigest() for n in bd.VC_RUNTIME}
+            with mock.patch.object(bd, "VC_RUNTIME", good):
+                bd.add_vc_runtime(out, src)
+            self.assertEqual({p.name for p in out.iterdir()}, {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"})
+            self.assertEqual(bd.built_pes(out), [], "a changed file would lose its signature")
+
+    def test_the_build_adds_the_runtime_and_then_checks_the_pack(self):
+        src = (ROOT / "tools" / "build_desktop.py").read_text(encoding="utf-8").split("def main(")[1]
+        self.assertLess(src.index("add_vc_runtime(out)"), src.index("check_self_contained(out)"))
+        self.assertLess(src.index("check_self_contained(out)"), src.index("pack_zip(out, pkg)"))
+
+
 class OwnerAnswers(unittest.TestCase):
     """The Windows pack carries the Microsoft notice; the README says how to check an
     unsigned download and what SmartScreen will say."""
@@ -301,7 +389,7 @@ class OwnerAnswers(unittest.TestCase):
                 for f in ("LICENSE", "CREDITS.md", "README.md", "LICENCE-CHECKS.md"):
                     self.assertTrue((out / f).is_file(), f)
             notice = (win / "MICROSOFT-NOTICE.txt").read_text(encoding="utf-8")
-            for part in ("Microsoft", "vcruntime140.dll", "vcruntime140_1.dll", "spv-engine.exe", "Redistributable"):
+            for part in ("Microsoft", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "spv-engine.exe"):
                 self.assertIn(part, notice)
             self.assertFalse((lin / "MICROSOFT-NOTICE.txt").exists())
 

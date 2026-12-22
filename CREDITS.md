@@ -25,7 +25,7 @@ screen) by **Raskul**, released here under the MIT licence by its author.
 | Kotlin standard library | Android app | Apache-2.0 | https://kotlinlang.org/ |
 | kotlinx.coroutines | Android app | Apache-2.0 | https://github.com/Kotlin/kotlinx.coroutines |
 | AndroidX (with the Flutter embedding) | Android app | Apache-2.0 | https://developer.android.com/jetpack/androidx |
-| Microsoft C and C++ runtime | Windows: the compiler's start-up code; vcruntime140 DLLs inside the desktop engine, as python.org ships them | Microsoft Distributable Code terms | https://visualstudio.microsoft.com/ |
+| Microsoft C and C++ runtime | Windows: the compiler's start-up code; vcruntime140 DLLs inside the desktop engine, as python.org ships them; the Visual C++ runtime DLLs beside the app | Microsoft Distributable Code terms | https://visualstudio.microsoft.com/ |
 
 Build and host tools, not in any pack: Pillow (MIT-CMU, makes the icons), JUnit 4 (EPL-1.0,
 Android unit tests) and Node.js (MIT, runs the chain view on the node host).

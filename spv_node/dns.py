@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import os
 import socket
 import struct
 import threading
@@ -281,6 +282,48 @@ class DnsForwarder:
                     pass
         except OSError:
             pass
+
+
+def wire_name(name: str) -> bytes:
+    return b"".join(bytes([len(x)]) + x for x in name.encode("ascii").split(b".")) + b"\0"
+
+
+def _past_name(msg: bytes, at: int) -> int:
+    while msg[at]:
+        if msg[at] >= 0xC0:
+            return at + 2
+        at += 1 + msg[at]
+    return at + 1
+
+
+def lookup(name: str, upstream: tuple[str, int], timeout: float = TIMEOUT) -> list[str]:
+    """The IPv4 addresses of a name, asked of the resolver the clients' questions go to: the
+    same answers they get, and nothing of the host's own name service is needed. OSError when
+    it gives none."""
+    query = os.urandom(2) + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0) + wire_name(name) + b"\0\x01\0\x01"
+    end = time.monotonic() + timeout
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(upstream)
+        s.send(query)
+        while (left := end - time.monotonic()) > 0:
+            s.settimeout(left)
+            msg = s.recv(4096)
+            if len(msg) < len(query) or msg[:2] != query[:2] or not msg[2] & 0x80 or msg[12 : len(query)].lower() != query[12:].lower():
+                continue  # not the answer to this question
+            out, at = [], len(query)
+            try:
+                for _ in range(int.from_bytes(msg[6:8], "big")):
+                    at = _past_name(msg, at)
+                    kind, cls, _, size = struct.unpack("!HHIH", msg[at : at + 10])
+                    if (kind, cls, size) == (1, 1, 4):
+                        out.append(socket.inet_ntoa(msg[at + 10 : at + 14]))
+                    at += 10 + size
+            except (IndexError, struct.error):
+                raise OSError("bad answer") from None
+            if not out:
+                raise OSError("no address")
+            return out
+    raise socket.timeout("no answer")
 
 
 @contextlib.contextmanager

@@ -239,6 +239,7 @@ class NodeNetGuards(unittest.TestCase):
             self.assertIn('oifname "$TUN" drop', text)
             fwd = body.split("chain forward", 1)[1].split("chain output", 1)[0]
             self.assertIn('iifname "$TUN" ip daddr $PRIVATE drop', fwd)
+            self.assertIn('iifname "$TUN" ct state invalid drop', fwd)
             self.assertIn("$OTHERS", fwd)
             if "iifname \"$TUN\" accept" in fwd:
                 self.assertLess(fwd.index("$PRIVATE drop"), fwd.index('iifname "$TUN" accept'))

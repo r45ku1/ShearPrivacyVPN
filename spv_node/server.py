@@ -18,7 +18,10 @@ import argparse
 import hashlib
 import hmac
 import ipaddress
+import json
 import os
+import platform
+import re
 import select
 import signal
 import socket
@@ -36,8 +39,10 @@ from spv.handshake import HandshakeError, TunnelParams, node_complete_hello
 from spv.session import SessionCrypto
 from spv.wire import HEADER_LEN, HYBRID_MIN, MsgType, WireError, pack_busy, pack_cookie, parse_hello_cookie, peek_type
 
+from . import flows
 from .billing import Biller, BillingConfig, ChainView, CreditStore, SessionBill
-from .dns import DnsForwarder
+from .dns import DnsForwarder, lookup
+from .wallet_path import WalletPath
 
 TUNSETIFF = 0x400454CA
 IFF_TUN = 0x0001
@@ -47,6 +52,9 @@ IDLE_SEC = 180.0
 UNCONFIRMED_SEC = 10.0  # a session no sealed frame has confirmed yet
 MAX_SESSIONS = 250
 MAX_SESSIONS_PER_SOURCE = 4  # one address never holds every seat
+# A full node also ends a session that for this long has moved nothing but the wallet path's
+# packets, and has no payment on its way: time enough to catch up and pay.
+PATH_SEAT_SEC = 1800.0
 EVICT_IDLE_SEC = 30.0  # a full node ends an unpaid session that has moved no data for this long
 # A freed tunnel address is given out again only once the kernel's flows for it are cleared
 # and this long has passed (past a pending DNS answer, 5 s), so nothing of its last user's
@@ -74,6 +82,7 @@ class Session:
     bill: SessionBill | None = None
     hello_key: bytes | None = None  # while unconfirmed: the hello whose answer is kept for a repeat
     data_last: float = field(default_factory=time.monotonic)  # the last DATA either way
+    path_since: float | None = None  # on the wallet path only, since then
     challenge: bytes | None = None  # sent to an address the session roamed to, not yet answered
     challenge_addr: tuple | None = None
     challenge_at: float = -1e18
@@ -135,12 +144,18 @@ class Node:
         self._given: set[str] = set()
         self._freed: dict[str, float] = {}
         self._cleared: set[str] = set()
+        self._ending: set[str] = set()  # freed, and its connections to a wallet node are not over
         self._cleared_lock = threading.Lock()
         # Called with each freed address (main: clear its kernel flows and pending lookups,
         # then cleared(ip)). None: nothing to clear (tests), so it is clear at once.
         self.on_free = None
+        # With a wallet path, called at once with each freed address and its connections to a
+        # wallet node (main: clear everything else of it); on_free follows when those are over.
+        self.on_leave = None
         # None: the node does not bill (a private node); every session runs free.
         self.biller: Biller | None = None
+        # What a session with no grace and no credit still reaches (None: nothing).
+        self.wallet_path: WalletPath | None = None
         # A hello's answer, kept while its session is unconfirmed, so a hello sent again (its
         # answer was lost) gets the same answer, not a second session. Memory only.
         self._answers: dict[bytes, tuple[bytes, bytes]] = {}
@@ -187,11 +202,21 @@ class Node:
         if s is not None:
             self.by_ip.pop(s.vpn_ip, None)
             self._forget_answer(s)
-            self._freed[s.vpn_ip] = time.monotonic() if now is None else now
-            if self.on_free is None:
-                self.cleared(s.vpn_ip)
+            now = time.monotonic() if now is None else now
+            self._freed[s.vpn_ip] = now
+            if self.wallet_path is None:
+                self._clear(s.vpn_ip)
             else:
-                self.on_free(s.vpn_ip)
+                left = self.wallet_path.gone(s.vpn_ip)
+                self._ending.add(s.vpn_ip)
+                if self.on_leave is not None:
+                    self.on_leave(s.vpn_ip, left)
+
+    def _clear(self, ip: str) -> None:
+        if self.on_free is None:
+            self.cleared(ip)
+        else:
+            self.on_free(ip)
 
     def _forget_answer(self, s: Session) -> None:
         if s.hello_key is not None:
@@ -212,17 +237,33 @@ class Node:
                     or (self._unpaid(s) and now - s.data_last > IDLE_SEC)]:
             self.drop(sid, now)
         self.limiter.prune(now)
+        if self.biller is not None:
+            self.biller.grace.prune(now)
+        if self.wallet_path is not None:
+            self.wallet_path.prune(now)
+        busy = self.wallet_path.busy(now) if self._ending else ()
+        for ip in [ip for ip in self._ending if socket.inet_aton(ip) not in busy]:
+            self._ending.remove(ip)
+            self._clear(ip)
+
+    def lookups_due(self, now: float, last: float) -> bool:
+        """Every minute; every ten seconds while a wallet node's name was never found."""
+        every = 10 if self.wallet_path is not None and self.wallet_path.missing() else 60
+        return int(now) // every != int(last) // every
 
     def _make_room(self, now: float) -> bool:
         """A full node ends the unpaid session that has moved no data for longest, if that is
-        at least EVICT_IDLE_SEC and no receipt of it waits for the chain; True when a seat is
-        free now."""
-        idle = [(s.data_last, k) for k, s in self.by_sid.items()
-                if s.confirmed and self._unpaid(s) and now - s.data_last >= EVICT_IDLE_SEC
-                and not (self.biller is not None and s.bill is not None and self.biller.waiting(s.bill, now))]
-        if not idle:
+        at least EVICT_IDLE_SEC and no receipt of it waits for the chain; else the one that has
+        been on the wallet path only for longest, if that is at least PATH_SEAT_SEC. True when
+        a seat is free now."""
+        unpaid = [(k, s) for k, s in self.by_sid.items()
+                  if s.confirmed and self._unpaid(s)
+                  and not (self.biller is not None and s.bill is not None and self.biller.waiting(s.bill, now))]
+        go = [(s.data_last, k) for k, s in unpaid if now - s.data_last >= EVICT_IDLE_SEC] \
+            or [(s.path_since, k) for k, s in unpaid if s.path_since is not None and now - s.path_since >= PATH_SEAT_SEC]
+        if not go:
             return False
-        self.drop(min(idle)[1], now)
+        self.drop(min(go)[1], now)
         return True
 
     def _cookie_allowed(self, now: float) -> bool:
@@ -368,7 +409,14 @@ class Node:
             # and the node's resolver: never another client, the host's own networks or
             # the cloud's metadata service.
             if _source_ip(payload) == sess.vpn_ip and self.may_reach(_dest_ip(payload), *_proto_port(payload)):
-                if self._charge(sess, len(payload), send, now):
+                if self.wallet_path is not None and sess.bill is not None and not self.wallet_path.let_out(sess.bill.tag, payload, now):
+                    # Past its share of connections to a wallet node, or one that is over: it costs nothing.
+                    if (told := self.wallet_path.answer(payload)) is not None:
+                        send(sess.crypto.seal(MsgType.DATA, told), sess.addr)
+                    return
+                if self._charge(sess, payload, True, send, now):
+                    if self.wallet_path is not None and sess.bill is not None:
+                        self.wallet_path.went_out(sess.bill.tag, payload, now)
                     sess.data_last = now
                     tun_write(payload)
         elif kind == MsgType.PING:
@@ -390,16 +438,22 @@ class Node:
             if answer is not None:
                 send(sess.crypto.seal(MsgType.CREDIT, answer), addr)
 
-    def _charge(self, sess: Session, n: int, send, now: float) -> bool:
-        """True when the session may move n more bytes (always, on a node that does not bill)."""
+    def _charge(self, sess: Session, packet: bytes, up: bool, send, now: float) -> bool:
+        """True when the session may move this packet (always, on a node that does not bill):
+        out of its grace, then its credit, and with neither only on the wallet path."""
         if self.biller is None or sess.bill is None:
             return True
-        if self.biller.charge(sess.bill, n, now):
+        if self.biller.charge(sess.bill, len(packet), now):
+            sess.path_since = None
             return True
         if now - sess.bill.told_empty >= EMPTY_TELL_SEC:
             sess.bill.told_empty = now
             send(sess.crypto.seal(MsgType.CREDIT, self.biller.empty_notice(sess.bill)), sess.addr)
-        return False
+        if self.wallet_path is None or not self.wallet_path.carry(sess.bill.tag, packet, up, self.gateway, now):
+            return False
+        if sess.path_since is None:
+            sess.path_since = now
+        return True
 
     def from_host(self, packet: bytes) -> bool:
         """A packet the host itself sent toward a client, other than the resolver's answers and
@@ -419,12 +473,16 @@ class Node:
 
     def on_tun(self, packet: bytes, send) -> None:
         dst = _dest_ip(packet)
-        sid = self.by_ip.get(dst) if dst else None
-        if sid is None or self.from_host(packet):
+        if dst is None or self.from_host(packet):
+            return
+        now = time.monotonic()
+        if self.wallet_path is not None:
+            self.wallet_path.came_back(packet, now)
+        sid = self.by_ip.get(dst)
+        if sid is None:
             return
         sess = self.by_sid[sid]
-        now = time.monotonic()
-        if self._charge(sess, len(packet), send, now):
+        if self._charge(sess, packet, False, send, now):
             sess.data_last = now
             send(sess.crypto.seal(MsgType.DATA, packet), sess.addr)
 
@@ -471,15 +529,25 @@ class FlowClearer:
         self.retry = retry
         self.again = again
         self._before = before
-        self._run = run or self._conntrack
+        self._run = run or self._flows
         self._q: "queue.Queue[tuple[str, int]]" = queue.Queue()
         threading.Thread(target=self._loop, name="spv-flow-clear", daemon=True).start()
 
     def clear(self, ip: str) -> None:
         self._q.put((ip, 1))
 
+    def clear_others(self, ip: str, left: list[tuple[bytes, bytes]]) -> None:
+        """At once, all but [left]."""
+        self._q.put((ip, left))
+
+    @staticmethod
+    def _flows(ip: str) -> bool:
+        flows.clear(ip)
+        return True
+
     @staticmethod
     def _conntrack(ip: str) -> bool:
+        """The same by commands, for a kernel older than flows needs."""
         for side in ("-s", "-d"):
             p = subprocess.run(["conntrack", "-D", side, ip], capture_output=True, text=True, timeout=10)
             if p.returncode != 0 and "0 flow entries" not in p.stderr:
@@ -494,6 +562,17 @@ class FlowClearer:
     def _loop(self) -> None:
         while True:
             ip, step = self._q.get()
+            if isinstance(step, list):
+                try:
+                    for near, node in step:
+                        flows.keep(near, node)
+                    flows.clear(ip, kept=True)
+                    ok = True
+                except Exception:
+                    ok = False
+                if not ok and ip in self.node._ending:  # else it is cleared whole, and may be another's
+                    self._later(self.retry, (ip, step))
+                continue
             try:
                 # Connections that are not closed yet keep the address back: tried again later,
                 # so one slow address never holds up the others.
@@ -524,11 +603,46 @@ def open_store(path: Path, init: bool, keep_blocks: int, chain, floor: int = 0) 
     return CreditStore(path, init=init, keep_blocks=keep_blocks, floor=floor)
 
 
-def conntrack_or_stop(which=shutil.which) -> None:
-    """A node that cannot clear a freed address's flows does not start: the next user of the
-    address would get the last one's traffic."""
-    if which("conntrack") is None:
+def clear_when_freed(node: "Node", dns, clearer: FlowClearer) -> None:
+    def on_free(ip: str) -> None:
+        dns.forget(ip)  # at once; the clearer waits for its connections to be gone
+        clearer.clear(ip)
+
+    def on_leave(ip: str, left: list[tuple[bytes, bytes]]) -> None:
+        dns.forget(ip)
+        clearer.clear_others(ip, left)
+
+    node.on_free, node.on_leave = on_free, on_leave
+
+
+def clear_all_or_stop(net: ipaddress.IPv4Network, run) -> None:
+    """Before the first session: what the last run's sessions left in the kernel, for every tunnel
+    address, as each may be given out at once."""
+    try:
+        ok = all(run(str(ip)) for ip in net.hosts())
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if not ok:
+        raise SystemExit("spv-node: cannot clear the last run's connection tracking")
+
+
+def clear_flows_or_stop(node: "Node", dns) -> None:
+    """All that the kernel remembers of a tunnel address goes: now, and whenever one is freed."""
+    run = conntrack_or_stop(path=node.wallet_path is not None)
+    clear_all_or_stop(node.net, run)
+    clear_when_freed(node, dns, FlowClearer(node, run=run, before=dns.forget_and_wait))
+
+
+def conntrack_or_stop(which=None, works=None, path: bool = False):
+    """How a freed address's flows are cleared: by the node itself, or by a command. A node that cannot
+    does not start: the next user of the address would get the last one's traffic."""
+    if (works or flows.works)():
+        return FlowClearer._flows
+    if path:
+        raise SystemExit("spv-node: walletPath needs Linux 6.9 or later, and CAP_NET_ADMIN")
+    if (which or shutil.which)("conntrack") is None:
         raise SystemExit("spv-node: conntrack is needed (the conntrack package)")
+    return FlowClearer._conntrack
 
 
 def read_host_ips(read=None) -> frozenset[str]:
@@ -564,6 +678,13 @@ def refresh_host_ips(node: "Node", read=None) -> None:
         pass
 
 
+def refresh_lookups(node: "Node", now: float) -> None:
+    """What the node reads again every minute, off the packet loop."""
+    refresh_host_ips(node)
+    if node.wallet_path is not None:
+        node.wallet_path.refresh(now)
+
+
 def _source_ip(pkt: bytes) -> str | None:
     if len(pkt) < 20 or pkt[0] >> 4 != 4:
         return None
@@ -591,6 +712,39 @@ def load_key(state: Path) -> ElGamalPrivateKey:
     return key
 
 
+CONFIG_KEYS = {"payCodeFile", "rate", "graceBytes", "minConf", "keepBlocks", "chainView", "walletPath"}
+
+
+def check_config(path: str, upstream: tuple[str, int]) -> int:
+    """For the operator, before a restart: the unit throws the node's own output away, so a
+    config it cannot use would only show as a node that keeps restarting. 0 when all is well."""
+    try:
+        cfg = BillingConfig.load(path)
+        unknown = sorted(set(json.loads(Path(path).read_text(encoding="utf-8"))) - CONFIG_KEYS)
+    except (OSError, ValueError, TypeError) as e:
+        print(f"cannot be used: {e}")
+        return 1
+    for key in unknown:
+        print(f"unknown setting, not read: {key}")
+    if cfg.wallet_path is None:
+        print("no wallet path: at zero credit everything is dropped")
+        return int(bool(unknown))
+    p, bad = cfg.wallet_path, bool(unknown)
+    print(f"wallet path: {p.source_hour} bytes an hour and {p.source_sec} a second for each address, {p.exit_hour} an hour in all")
+    print(f"connections to the nodes: {p.source_links} for each address, {p.exit_links} in all")
+    version = re.match(r"(\d+)\.(\d+)", platform.release())  # not by trying: this runs without the node's rights
+    if version is not None and tuple(map(int, version.groups())) < (6, 9):
+        bad = True
+        print("  walletPath needs Linux 6.9 or later: the node will not start")
+    for name, port in p.nodes:
+        try:
+            print(f"  {name}:{port} is at {', '.join(lookup(name, upstream))}")
+        except OSError as e:
+            bad = True
+            print(f"  {name}:{port} was not found ({e})")
+    return int(bad)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Shear Privacy VPN node (RPT v3)")
     ap.add_argument("--listen", default="0.0.0.0:44044")
@@ -605,7 +759,13 @@ def main(argv=None) -> int:
     ap.add_argument("--billing-init", action="store_true",
                     help="start an empty credit store if there is none (first start only)")
     ap.add_argument("--print-public", action="store_true", help="print the node's public key (hex) and exit")
+    ap.add_argument("--check", action="store_true",
+                    help="read --billing, look its wallet nodes up, say what was found and exit; starts and changes nothing")
     a = ap.parse_args(argv)
+    up_host, up_port = a.dns_upstream.rsplit(":", 1)
+    upstream = (up_host, int(up_port))
+    if a.check:
+        return check_config(a.billing, upstream)
 
     key = load_key(Path(a.state))
     if a.print_public:
@@ -622,6 +782,10 @@ def main(argv=None) -> int:
         store = open_store(Path(a.state) / "credit.json", a.billing_init, cfg.keep_blocks, chain, a.billing_floor)
         node.biller = Biller(cfg, store, chain)
         node.biller.start_chain_lookups()
+        if cfg.wallet_path is not None:
+            node.wallet_path = WalletPath(cfg.wallet_path, lambda name: lookup(name, upstream))
+            # Off the loop: a resolver that is slow at boot holds up no paying session.
+            threading.Thread(target=refresh_lookups, args=(node, time.monotonic()), name="spv-lookups", daemon=True).start()
     host, port = a.listen.rsplit(":", 1)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
@@ -630,17 +794,9 @@ def main(argv=None) -> int:
     sock.setblocking(False)
     tun = open_tun(a.tun)
     os.set_blocking(tun, False)
-    up_host, up_port = a.dns_upstream.rsplit(":", 1)
-    dns = DnsForwarder(node.gateway, (up_host, int(up_port)), net=a.net)
+    dns = DnsForwarder(node.gateway, upstream, net=a.net)
     dns.owner_of = node.source_of
-    conntrack_or_stop()
-    clearer = FlowClearer(node, before=dns.forget_and_wait)
-
-    def on_free(ip: str) -> None:
-        dns.forget(ip)  # at once; the clearer waits for its connections to be gone
-        clearer.clear(ip)
-
-    node.on_free = on_free
+    clear_flows_or_stop(node, dns)
 
     def send(frame: bytes, addr) -> None:
         try:
@@ -654,6 +810,9 @@ def main(argv=None) -> int:
         except OSError:
             pass
 
+    if node.wallet_path is not None:
+        node.wallet_path.write = tun_write
+
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
@@ -661,7 +820,8 @@ def main(argv=None) -> int:
     while not stop:
         try:
             wake = [node.biller.lookups.wake_fd()] if node.biller is not None and node.biller.lookups else []
-            r, _, _ = select.select([sock, tun, *dns.fds(), *wake], [], [], 1.0)
+            r, _, _ = select.select([sock, tun, *dns.fds(), *wake], [], [],
+                                    1.0)
         except InterruptedError:
             continue
         if sock in r:
@@ -692,15 +852,24 @@ def main(argv=None) -> int:
         dns.handle([f for f in r if f is not sock and f is not tun and f not in wake])
         now = time.monotonic()
         if now - last >= 2.0:
-            if int(now) // 60 != int(last) // 60:
+            if node.lookups_due(now, last):
                 # An address the host gains is never reachable either; read off the loop.
-                threading.Thread(target=refresh_host_ips, args=(node,), name="spv-host-ips", daemon=True).start()
+                threading.Thread(target=refresh_lookups, args=(node, now), name="spv-lookups", daemon=True).start()
             node.expire(now)
             dns.expire(now)
             if node.biller is not None:
                 node.biller.store.maybe_flush(now)
             last = now
-    # Forget every session at once; tell nobody anything.
+    # Forget every session at once; tell no client anything. What they had open at a wallet node
+    # is ended, or the next start would count from nothing what the node still holds.
+    if node.wallet_path is not None:
+        if node.wallet_path.end_all(time.monotonic()):
+            end = time.monotonic() + 0.5
+            while (left := end - time.monotonic()) > 0 and select.select([tun], [], [], left)[0]:
+                try:
+                    node.wallet_path.came_back(os.read(tun, 65535), time.monotonic())
+                except OSError:
+                    break
     if node.biller is not None:
         node.biller.stop_chain_lookups()
         node.biller.store.flush()

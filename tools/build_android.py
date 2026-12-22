@@ -1,6 +1,6 @@
 """Build the Android release (an APK signed with the offline release key) into dist/.
 
-    python tools/build_android.py [--version 1.0.0]
+    python tools/build_android.py [--version 1.0.1]
 
 Like the desktop packs (tools/build_desktop.py): built only from the committed head, in the
 neutral folder, and scanned for the builder's paths and name before it is kept. The release
@@ -59,7 +59,7 @@ def apksigner() -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--version", default="1.0.1")
     ap.add_argument("--here", action="store_true", help="build in this folder (only the neutral one)")
     a = ap.parse_args(argv)
     bd.leak_marks()  # a marks file that cannot be read stops the build before any step logs

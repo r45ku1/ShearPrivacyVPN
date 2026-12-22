@@ -346,9 +346,10 @@ class _Handler(BaseHTTPRequestHandler):
             kept = read_kept_code(self.server.pairing_file)
             if kept != new:
                 return self._reply(409, {"error": "code_file"}, n)
-            self._reply(200, {"ok": True}, n)  # proved with the code it was asked with
+            # Out before the answer: whoever has it never finds the old code still taken. The
+            # answer is proved with the code it was asked with (self._key).
             self.server.key = ca.control_key(new)
-            return
+            return self._reply(200, {"ok": True}, n)
         if self.path == "/v1/quit":
             out = eng.disconnect()
             self._reply(200, out, n)

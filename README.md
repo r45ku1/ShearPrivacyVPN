@@ -23,7 +23,7 @@ the Privacy VPN vortice, Continuum buys 10 GiB at a time from Spendable when les
 2 GiB is left, and hands this app an anonymous credit; the node sees only a payment and a
 credit, never who you are. Unused GiB carry over; nothing is paid past your cap, and a
 higher rate needs your agreement again. Each address gets a small grace allowance, 32 MiB
-an hour, so the first top-up can go through. The app shows the rate and the GiB left, and never pays.
+an hour, to look around before the first top-up. The app shows the rate and the GiB left, and never pays.
 See [docs/BILLING.md](docs/BILLING.md).
 
 ## Parts
@@ -66,8 +66,8 @@ which stays outside the repo: in plain text, UTF-16 and UTF-32, and inside every
 and zip layer. Every Windows binary the build makes carries the pack's fixed time, not the
 build's.
 
-On Windows the app needs the Microsoft Visual C++ Redistributable (x64), which most PCs
-already have; it is not in the pack. The Microsoft parts that are in it are named in
+The Windows pack brings the Microsoft Visual C++ runtime the app needs; nothing has to be
+installed first. The Microsoft parts in it are named in
 MICROSOFT-NOTICE.txt in the pack (see also [docs/LICENCE-CHECKS.md](docs/LICENCE-CHECKS.md)).
 
 ## Checking a download
@@ -75,12 +75,12 @@ MICROSOFT-NOTICE.txt in the pack (see also [docs/LICENCE-CHECKS.md](docs/LICENCE
 Each release has a `SHA256SUMS.txt` beside its packs. Check the file you downloaded
 against it before you run anything from it:
 
-    Get-FileHash ShearPrivacyVPN-1.0.0-windows-x64.zip -Algorithm SHA256   # Windows (PowerShell)
+    Get-FileHash ShearPrivacyVPN-1.0.1-windows-x64.zip -Algorithm SHA256   # Windows (PowerShell)
     sha256sum -c --ignore-missing SHA256SUMS.txt                           # Linux
 
 The hash must match the line for that file exactly.
 
-The Windows programs of 1.0.0 are not code-signed. The first time you start one, Windows
+The Windows programs are not code-signed. The first time you start one, Windows
 SmartScreen may say "Windows protected your PC". Once the hash matches, choose
 "More info", then "Run anyway". Windows also asks before the tunnel engine starts, because
 it changes the network settings.
